@@ -1959,6 +1959,7 @@ on conflict (codigo) do nothing;
 --   select bpos_admin.crear_usuario('david', null, 'admin',  'David');
 --   select bpos_admin.crear_usuario('caja',  null, 'cajero', 'Caja bar');
 --   select bpos_admin.restablecer_clave('caja', 'ClaveTemporalNueva1');
+--   select bpos_admin.renombrar_usuario('caja', 'tania', 'Tania');
 --
 -- Con null en la clave se genera una temporal y sale en el resultado.
 -- Cada persona la cambia por una propia en su primer ingreso.
@@ -2023,6 +2024,39 @@ begin
   return 'Clave temporal puesta para ' || lower(btrim(p_usuario));
 end $$;
 revoke all on function bpos_admin.restablecer_clave(text, text) from public, anon, authenticated, service_role;
+
+-- Cambia el usuario con el que se entra (y el nombre que se ve). Conserva la clave.
+--   select bpos_admin.renombrar_usuario('caja', 'tania', 'Tania');
+create or replace function bpos_admin.renombrar_usuario(p_usuario text, p_nuevo text, p_nombre text default null)
+returns text language plpgsql security definer set search_path = '' as $$
+declare
+  v_viejo text := lower(btrim(coalesce(p_usuario, '')));
+  v_nuevo text := lower(btrim(coalesce(p_nuevo, '')));
+  v_email text := v_nuevo || '@pos.bahiapadel.local';
+  v_id uuid;
+begin
+  if v_nuevo !~ '^[a-z0-9._-]{2,40}$' then raise exception 'Usuario inválido: usa letras minúsculas, números, punto o guion'; end if;
+  select user_id into v_id from public.bpos_usuarios where usuario = v_viejo;
+  if v_id is null then raise exception 'No existe el usuario % en bpos_usuarios', p_usuario; end if;
+  if exists (select 1 from public.bpos_usuarios where usuario = v_nuevo and user_id <> v_id) then
+    raise exception 'Ya existe el usuario %', v_nuevo;
+  end if;
+  if exists (select 1 from auth.users where lower(email) = v_email and id <> v_id) then
+    raise exception 'Ya hay una cuenta con el correo %', v_email;
+  end if;
+  update public.bpos_usuarios set usuario = v_nuevo, nombre = coalesce(nullif(btrim(coalesce(p_nombre, '')), ''), nombre)
+   where user_id = v_id;
+  -- Solo cambia el correo interno con el que se entra; si la cuenta tiene un correo real, se deja igual.
+  update auth.users
+     set email = v_email, updated_at = now(),
+         raw_user_meta_data = coalesce(raw_user_meta_data, '{}'::jsonb) || jsonb_build_object('bpos_usuario', v_nuevo)
+   where id = v_id and lower(email) like '%@pos.bahiapadel.local';
+  update auth.identities
+     set identity_data = identity_data || jsonb_build_object('email', v_email), updated_at = now()
+   where user_id = v_id and provider = 'email' and lower(identity_data->>'email') like '%@pos.bahiapadel.local';
+  return format('Usuario %s ahora es %s', v_viejo, v_nuevo);
+end $$;
+revoke all on function bpos_admin.renombrar_usuario(text, text, text) from public, anon, authenticated, service_role;
 
 -- Registro de usuarios desde la app (función de Netlify con la clave secreta de Supabase).
 -- Solo la puede llamar service_role; nunca el navegador.

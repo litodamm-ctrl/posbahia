@@ -39,6 +39,7 @@ Se puede usar el proyecto del club (**Bahia Padel Project**): todas las tablas e
    ```
 
    Para restablecer una clave: `select bpos_admin.restablecer_clave('caja', 'ClaveTemporal123');`
+   Para cambiar el usuario con el que alguien entra (conserva su clave): `select bpos_admin.renombrar_usuario('caja', 'tania', 'Tania');`
 3. Recomendado: **Authentication → Sign In / Providers → desactiva “Allow new users to sign up”**. Igual, solo entra al POS quien esté en `bpos_usuarios`.
 
 ### 2. Netlify

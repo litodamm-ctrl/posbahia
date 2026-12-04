@@ -722,3 +722,26 @@ test('el catálogo trae los productos más vendidos: por cuentas en que aparecen
   cat = await rpc('bpos_catalogo');
   assert.ok(!nombres(cat.mas_vendidos).includes('CAF-010'), 'los inactivos no salen');
 });
+
+test('renombrar un usuario cambia con qué entra y su nombre, sin tocar la clave', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  // Lo mínimo de Supabase Auth que toca la función
+  await db.exec(`alter table auth.users add column if not exists raw_user_meta_data jsonb, add column if not exists updated_at timestamptz,
+                   add column if not exists encrypted_password text;
+                 create table if not exists auth.identities (user_id uuid, provider text, identity_data jsonb, updated_at timestamptz);`);
+  await db.query(`update auth.users set email = 'caja@pos.bahiapadel.local', encrypted_password = 'hash-x' where id = $1`, [CAJERO.id]);
+  await db.query(`insert into auth.identities values ($1, 'email', '{"email":"caja@pos.bahiapadel.local","sub":"x"}', now())`, [CAJERO.id]);
+  const r = (await db.query(`select bpos_admin.renombrar_usuario('Caja', 'tania', 'Tania') as r`)).rows[0].r;
+  assert.equal(r, 'Usuario caja ahora es tania');
+  const u = (await db.query(`select u.email, u.encrypted_password, u.raw_user_meta_data->>'bpos_usuario' as meta, i.identity_data->>'email' as ie,
+                                    b.usuario, b.nombre, b.rol
+                               from auth.users u join auth.identities i on i.user_id = u.id join public.bpos_usuarios b on b.user_id = u.id
+                              where u.id = $1`, [CAJERO.id])).rows[0];
+  assert.deepEqual(u, { email: 'tania@pos.bahiapadel.local', encrypted_password: 'hash-x', meta: 'tania', ie: 'tania@pos.bahiapadel.local',
+                        usuario: 'tania', nombre: 'Tania', rol: 'cajero' });
+  await comoUsuario(CAJERO.id);
+  assert.equal((await rpc('bpos_estado')).yo.usuario, 'tania', 'la sesión sigue funcionando');
+  await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('tania', 'david')`), /Ya existe el usuario david/);
+  await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('tania', 'caja 3')`), /Usuario inválido/);
+  await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('nadie', 'otro')`), /No existe el usuario/);
+});

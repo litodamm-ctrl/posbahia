@@ -195,6 +195,27 @@ alter table public.bpos_items alter column cantidad type numeric(14,4);
 alter table public.bpos_productos alter column stock type numeric(14,4), alter column stock_minimo type numeric(14,4);
 alter table public.bpos_mov_stock alter column cantidad type numeric(14,4), alter column stock_resultante type numeric(14,4);
 
+-- v4: facturación electrónica (Siigo). Estado por cuenta, código Siigo por producto y correo del cliente.
+alter table public.bpos_cuentas
+  add column if not exists cliente_email text,
+  add column if not exists fe_estado text not null default 'no_aplica',
+  add column if not exists fe_id text,
+  add column if not exists fe_numero text,
+  add column if not exists fe_cufe text,
+  add column if not exists fe_error text,
+  add column if not exists fe_intentos int not null default 0,
+  add column if not exists fe_actualizado timestamptz,
+  add column if not exists fe_respuesta jsonb;
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'bpos_cuentas_fe_estado_check') then
+    alter table public.bpos_cuentas add constraint bpos_cuentas_fe_estado_check
+      check (fe_estado in ('no_aplica', 'pendiente', 'enviando', 'enviada', 'aceptada', 'rechazada', 'error'));
+  end if;
+end $$;
+create index if not exists bpos_cuentas_fe_pendientes on public.bpos_cuentas (cerrada_en) where fe_estado in ('pendiente', 'enviando', 'error', 'rechazada');
+alter table public.bpos_productos add column if not exists codigo_siigo text;
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -267,7 +288,8 @@ returns jsonb language sql stable security definer set search_path = public, pg_
   select jsonb_build_object(
     'id', c.id, 'numero', c.numero, 'nombre', c.nombre, 'mesa_id', c.mesa_id, 'mesa', m.nombre,
     'estado', c.estado, 'notas', c.notas,
-    'cliente_nombre', c.cliente_nombre, 'cliente_doc', c.cliente_doc, 'ref_factura', c.ref_factura,
+    'cliente_nombre', c.cliente_nombre, 'cliente_doc', c.cliente_doc, 'cliente_email', c.cliente_email, 'ref_factura', c.ref_factura,
+    'fe_estado', c.fe_estado, 'fe_numero', c.fe_numero, 'fe_cufe', c.fe_cufe, 'fe_error', c.fe_error, 'fe_id', c.fe_id,
     'descuento', t.descuento, 'descuento_motivo', c.descuento_motivo, 'propina', t.propina,
     'abierta_en', c.abierta_en, 'abierta_por', ua.nombre,
     'cerrada_en', c.cerrada_en, 'cerrada_por', uc.nombre,
@@ -303,6 +325,11 @@ begin
   if c.estado <> 'abierta' then raise exception 'La cuenta % ya no está abierta.', c.nombre; end if;
   return c;
 end $$;
+
+create or replace function public.bpos__fe_activa()
+returns boolean language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce((select (valor->>'activa')::boolean from public.bpos_config where clave = 'facturacion'), false)
+$$;
 
 create or replace function public.bpos__config_num(p_clave text, p_defecto numeric)
 returns numeric language sql stable security definer set search_path = public, pg_temp as $$
@@ -795,8 +822,11 @@ begin
 end $$;
 
 -- Cierra una cuenta pagada: descuenta inventario y asigna consecutivo.
+-- Si la facturación electrónica está encendida, la cuenta queda 'pendiente' para enviarla a Siigo.
+drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text);
 create or replace function public.bpos_cerrar_cuenta(
-  p_cuenta uuid, p_cliente_nombre text default null, p_cliente_doc text default null, p_ref_factura text default null)
+  p_cuenta uuid, p_cliente_nombre text default null, p_cliente_doc text default null, p_ref_factura text default null,
+  p_cliente_email text default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
@@ -832,7 +862,9 @@ begin
          cerrada_por = v_uid, cerrada_en = now(), descuento = t.descuento,
          cliente_nombre = coalesce(nullif(btrim(coalesce(p_cliente_nombre, '')), ''), c.nombre),
          cliente_doc = coalesce(nullif(btrim(coalesce(p_cliente_doc, '')), ''), c.cliente_doc),
-         ref_factura = nullif(btrim(coalesce(p_ref_factura, '')), '')
+         cliente_email = coalesce(nullif(lower(btrim(coalesce(p_cliente_email, ''))), ''), c.cliente_email),
+         ref_factura = nullif(btrim(coalesce(p_ref_factura, '')), ''),
+         fe_estado = case when public.bpos__fe_activa() and t.subtotal - t.descuento > 0 then 'pendiente' else 'no_aplica' end
    where id = c.id;
   return public.bpos__cuenta_json(c.id);
 end $$;
@@ -921,6 +953,7 @@ begin
   return coalesce((
     select jsonb_agg(x order by x.fecha desc)
       from (select c.id, c.numero, c.nombre, coalesce(c.cliente_nombre, c.nombre) as cliente, c.cliente_doc, c.estado, c.ref_factura,
+                   c.fe_estado, c.fe_numero, c.fe_error,
                    coalesce(c.cerrada_en, c.anulada_en) as fecha, t2.total, t2.propina, t2.descuento,
                    uc.nombre as cerrada_por, c.anulacion_motivo,
                    (select string_agg(distinct x.metodo, ', ') from public.bpos_pagos x
@@ -1156,12 +1189,13 @@ begin
   end if;
   if v_id is null then
     insert into public.bpos_productos (codigo, nombre, categoria_id, precio, costo, impuesto, impuesto_pct,
-                                       controla_stock, stock, stock_minimo, precio_libre, es_cancha, activo, orden)
+                                       controla_stock, stock, stock_minimo, precio_libre, es_cancha, activo, orden, codigo_siigo)
     values (v_codigo, left(v_nombre, 120), nullif(p->>'categoria_id', '')::uuid,
             coalesce((p->>'precio')::bigint, 0), coalesce((p->>'costo')::bigint, 0), v_imp, v_pct,
             coalesce((p->>'controla_stock')::boolean, false), v_stock, coalesce((p->>'stock_minimo')::numeric, 0),
             coalesce((p->>'precio_libre')::boolean, false), coalesce((p->>'es_cancha')::boolean, false),
-            coalesce((p->>'activo')::boolean, true), coalesce((p->>'orden')::int, 0))
+            coalesce((p->>'activo')::boolean, true), coalesce((p->>'orden')::int, 0),
+            nullif(btrim(coalesce(p->>'codigo_siigo', '')), ''))
     returning id into v_id;
     if v_stock <> 0 then
       insert into public.bpos_mov_stock (producto_id, tipo, cantidad, stock_resultante, motivo, creado_por)
@@ -1178,6 +1212,7 @@ begin
            es_cancha = coalesce((p->>'es_cancha')::boolean, es_cancha),
            activo = coalesce((p->>'activo')::boolean, activo),
            orden = coalesce((p->>'orden')::int, orden),
+           codigo_siigo = case when p ? 'codigo_siigo' then nullif(btrim(coalesce(p->>'codigo_siigo', '')), '') else codigo_siigo end,
            actualizado_en = now()
      where id = v_id;
     if not found then raise exception 'Producto no encontrado.'; end if;
@@ -1225,9 +1260,10 @@ begin
     if v_codigo is not null then select id into v_id from public.bpos_productos where codigo = v_codigo; end if;
     if v_id is null then select id into v_id from public.bpos_productos where lower(nombre) = lower(v_nombre) and (codigo is null or v_codigo is null) limit 1; end if;
     if v_id is null then
-      insert into public.bpos_productos (codigo, nombre, categoria_id, precio, impuesto, impuesto_pct, controla_stock)
+      insert into public.bpos_productos (codigo, nombre, categoria_id, precio, impuesto, impuesto_pct, controla_stock, codigo_siigo)
       values (v_codigo, left(v_nombre, 120), v_cat, greatest(coalesce(nullif(r->>'precio', '')::bigint, 0), 0), v_imp, v_pct,
-              coalesce(nullif(r->>'controla_stock', '')::boolean, nullif(r->>'stock', '') is not null))
+              coalesce(nullif(r->>'controla_stock', '')::boolean, nullif(r->>'stock', '') is not null),
+              nullif(btrim(coalesce(r->>'codigo_siigo', '')), ''))
       returning id into v_id;
       v_creados := v_creados + 1;
     else
@@ -1235,6 +1271,7 @@ begin
          set nombre = left(v_nombre, 120), codigo = coalesce(v_codigo, codigo), categoria_id = coalesce(v_cat, categoria_id),
              precio = coalesce(nullif(r->>'precio', '')::bigint, precio), impuesto = v_imp, impuesto_pct = v_pct,
              controla_stock = coalesce(nullif(r->>'controla_stock', '')::boolean, controla_stock or nullif(r->>'stock', '') is not null),
+             codigo_siigo = coalesce(nullif(btrim(coalesce(r->>'codigo_siigo', '')), ''), codigo_siigo),
              actualizado_en = now()
        where id = v_id;
       v_actualizados := v_actualizados + 1;
@@ -1351,11 +1388,19 @@ create or replace function public.bpos_guardar_config(p_clave text, p_valor json
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare v_uid uuid := public.bpos__exigir(true);
 begin
-  if p_clave not in ('negocio', 'canchas', 'propina_pct', 'descuento_max_cajero_pct', 'papel', 'jornada_corte') then
+  if p_clave not in ('negocio', 'canchas', 'propina_pct', 'descuento_max_cajero_pct', 'papel', 'jornada_corte', 'facturacion') then
     raise exception 'Ajuste no válido.';
   end if;
   if p_clave = 'jornada_corte' and coalesce(p_valor #>> '{}', '') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' then
     raise exception 'La hora de corte debe ser HH:MM, por ejemplo 06:00.';
+  end if;
+  if p_clave = 'facturacion' then
+    if jsonb_typeof(p_valor) <> 'object' then raise exception 'Configuración de facturación inválida.'; end if;
+    if coalesce((p_valor->>'activa')::boolean, false)
+       and (coalesce(p_valor->>'documento_id', '') = '' or coalesce(p_valor->>'vendedor_id', '') = ''
+            or coalesce(p_valor #>> '{pagos,efectivo}', '') = '') then
+      raise exception 'Para encender la facturación electrónica elige el tipo de documento, el vendedor y al menos el medio de pago Efectivo.';
+    end if;
   end if;
   insert into public.bpos_config (clave, valor, actualizado_en) values (p_clave, p_valor, now())
   on conflict (clave) do update set valor = excluded.valor, actualizado_en = now();
@@ -1418,7 +1463,8 @@ insert into public.bpos_config (clave, valor) values
   ('propina_pct', '10'),
   ('descuento_max_cajero_pct', '10'),
   ('papel', '"80"'),
-  ('jornada_corte', '"06:00"')
+  ('jornada_corte', '"06:00"'),
+  ('facturacion', '{"activa":false,"proveedor":"siigo","consumidor_final":"222222222222","precios_con_impuesto":true,"enviar_dian":true,"enviar_correo":true,"crear_clientes":true,"ciudad":{"pais":"Co","departamento":"13","ciudad":"13001"},"impuestos":{},"pagos":{},"codigos_area":{}}')
 on conflict (clave) do nothing;
 
 insert into public.bpos_categorias (nombre, area, color, orden) values
@@ -1558,3 +1604,104 @@ begin
 end $$;
 revoke all on function public.bpos__registrar_usuario(uuid, text, text, text) from public, anon, authenticated;
 grant execute on function public.bpos__registrar_usuario(uuid, text, text, text) to service_role;
+
+-- ---------------------------------------------------------------------
+-- Facturación electrónica (Siigo)
+-- La app marca la cuenta como 'pendiente' al cerrarla; la función de Netlify
+-- 'facturacion' la toma, la envía a Siigo y guarda el resultado.
+-- ---------------------------------------------------------------------
+
+-- Volver a poner en cola una cuenta cobrada (por ejemplo, cerrada con la facturación apagada o con error).
+create or replace function public.bpos_fe_reintentar(p_cuenta uuid)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  c public.bpos_cuentas;
+begin
+  select * into c from public.bpos_cuentas where id = p_cuenta for update;
+  if not found or c.estado <> 'pagada' then raise exception 'Solo se facturan cuentas cobradas.'; end if;
+  if c.fe_estado in ('aceptada', 'enviada') then raise exception 'Esta cuenta ya tiene factura electrónica (%).', c.fe_numero; end if;
+  if c.fe_estado = 'enviando' and c.fe_actualizado > now() - interval '2 minutes' then
+    raise exception 'La factura se está enviando; espera un momento.';
+  end if;
+  if c.fe_estado = 'no_aplica' and public.bpos__rol() <> 'admin' then
+    raise exception 'Solo un administrador puede facturar una cuenta que se cerró sin factura electrónica.';
+  end if;
+  update public.bpos_cuentas set fe_estado = 'pendiente', fe_error = null where id = c.id;
+  perform public.bpos__aud(v_uid, 'fe_reintentar', c.id, jsonb_build_object('estado_anterior', c.fe_estado));
+  return public.bpos__cuenta_json(c.id);
+end $$;
+
+-- Solo para la función de Netlify (clave secreta): toma la cuenta para enviarla y devuelve todo lo necesario.
+create or replace function public.bpos__fe_tomar(p_cuenta uuid)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare c public.bpos_cuentas;
+begin
+  select * into c from public.bpos_cuentas where id = p_cuenta for update;
+  if not found or c.estado <> 'pagada' then raise exception 'Solo se facturan cuentas cobradas.'; end if;
+  if c.fe_estado in ('aceptada', 'enviada') then
+    return jsonb_build_object('ya_facturada', true, 'cuenta', public.bpos__cuenta_json(c.id));
+  end if;
+  if c.fe_estado = 'no_aplica' then raise exception 'Esta cuenta no está marcada para factura electrónica.'; end if;
+  if c.fe_estado = 'enviando' and c.fe_actualizado > now() - interval '2 minutes' then
+    raise exception 'La factura se está enviando; espera un momento.';
+  end if;
+  update public.bpos_cuentas
+     set fe_estado = 'enviando', fe_intentos = fe_intentos + 1, fe_actualizado = now()
+   where id = c.id;
+  return jsonb_build_object(
+    'ya_facturada', false,
+    'cuenta', public.bpos__cuenta_json(c.id),
+    'cliente_email', c.cliente_email,
+    'fe_id', c.fe_id,
+    'cerrada_local', to_char(c.cerrada_en at time zone 'America/Bogota', 'YYYY-MM-DD'),
+    'items', coalesce((select jsonb_agg(jsonb_build_object(
+                 'id', i.id, 'nombre', i.nombre, 'precio', i.precio, 'cantidad', i.cantidad,
+                 'importe', coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint,
+                 'manual', i.importe_manual is not null, 'impuesto', i.impuesto, 'impuesto_pct', i.impuesto_pct,
+                 'codigo', p.codigo, 'codigo_siigo', p.codigo_siigo, 'area', coalesce(cat.area, 'otros'))
+                 order by i.creado_en, i.id)
+               from public.bpos_items i
+               left join public.bpos_productos p on p.id = i.producto_id
+               left join public.bpos_categorias cat on cat.id = p.categoria_id
+              where i.cuenta_id = c.id and not i.anulado), '[]'::jsonb),
+    'config', coalesce((select valor from public.bpos_config where clave = 'facturacion'), '{}'::jsonb));
+end $$;
+
+-- Solo para la función de Netlify: guarda el resultado del envío.
+create or replace function public.bpos__fe_resultado(
+  p_cuenta uuid, p_estado text, p_id text default null, p_numero text default null, p_cufe text default null,
+  p_error text default null, p_respuesta jsonb default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if p_estado not in ('pendiente', 'enviada', 'aceptada', 'rechazada', 'error') then raise exception 'Estado inválido.'; end if;
+  update public.bpos_cuentas
+     set fe_estado = p_estado,
+         fe_id = coalesce(p_id, fe_id),
+         fe_numero = coalesce(p_numero, fe_numero),
+         fe_cufe = coalesce(p_cufe, fe_cufe),
+         fe_error = p_error,
+         fe_respuesta = coalesce(p_respuesta, fe_respuesta),
+         fe_actualizado = now(),
+         ref_factura = coalesce(p_numero, ref_factura)
+   where id = p_cuenta;
+  if not found then raise exception 'Cuenta no encontrada.'; end if;
+  insert into public.bpos_auditoria (user_id, accion, cuenta_id, detalle)
+  values (null, 'fe_resultado', p_cuenta, jsonb_build_object('estado', p_estado, 'numero', p_numero, 'error', p_error));
+  return public.bpos__cuenta_json(p_cuenta);
+end $$;
+
+do $$
+declare f record;
+begin
+  for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'public' and p.proname in ('bpos__fe_tomar', 'bpos__fe_resultado') loop
+    execute format('revoke all on function %s from public, anon, authenticated', f.sig);
+    execute format('grant execute on function %s to service_role', f.sig);
+  end loop;
+  for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'public' and p.proname in ('bpos_fe_reintentar', 'bpos_cerrar_cuenta') loop
+    execute format('revoke all on function %s from public, anon', f.sig);
+    execute format('grant execute on function %s to authenticated', f.sig);
+  end loop;
+end $$;

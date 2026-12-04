@@ -104,7 +104,7 @@ export default function Inventario() {
 function ProductoForm({ p, onCerrar }) {
   const { catalogo, llamar, refrescarCatalogo, avisar } = usePos();
   const [f, setF] = useState(() => ({
-    codigo: p?.codigo || '', nombre: p?.nombre || '', categoria_id: p?.categoria_id || catalogo.categorias[0]?.id || '',
+    codigo: p?.codigo || '', codigo_siigo: p?.codigo_siigo || '', nombre: p?.nombre || '', categoria_id: p?.categoria_id || catalogo.categorias[0]?.id || '',
     precio: p?.precio ?? '', costo: p?.costo ?? '', imp: p ? `${p.impuesto}|${Number(p.impuesto_pct)}` : 'INC|8',
     controla_stock: p?.controla_stock ?? false, stock_inicial: '', stock_minimo: p?.stock_minimo ?? 0,
     precio_libre: p?.precio_libre ?? false, es_cancha: p?.es_cancha ?? false, activo: p?.activo ?? true, orden: p?.orden ?? 0,
@@ -114,7 +114,7 @@ function ProductoForm({ p, onCerrar }) {
   const guardar = async () => {
     const [impuesto, pct] = f.imp.split('|');
     await llamar('bpos_guardar_producto', { p: {
-      id: p?.id || null, codigo: f.codigo, nombre: f.nombre, categoria_id: f.categoria_id || null,
+      id: p?.id || null, codigo: f.codigo, codigo_siigo: f.codigo_siigo, nombre: f.nombre, categoria_id: f.categoria_id || null,
       precio: Number(f.precio) || 0, costo: Number(f.costo) || 0, impuesto, impuesto_pct: Number(pct),
       controla_stock: f.controla_stock, stock_inicial: p ? undefined : parseNumero(f.stock_inicial) || 0,
       stock_minimo: parseNumero(f.stock_minimo) || 0, precio_libre: f.precio_libre, es_cancha: f.es_cancha,
@@ -153,7 +153,10 @@ function ProductoForm({ p, onCerrar }) {
         <label className="check"><input type="checkbox" checked={f.es_cancha} onChange={set('es_cancha')} /> Es alquiler de cancha</label>
         <label className="check"><input type="checkbox" checked={f.activo} onChange={set('activo')} /> Activo</label>
       </div>
-      <Campo etiqueta="Orden en el catálogo"><input inputMode="numeric" value={f.orden} onChange={set('orden')} style={{ maxWidth: 120 }} /></Campo>
+      <div className="rejilla3">
+        <Campo etiqueta="Código en Siigo (factura electrónica)"><input value={f.codigo_siigo} onChange={set('codigo_siigo')} maxLength={40} placeholder="Si es distinto al código" /></Campo>
+        <Campo etiqueta="Orden en el catálogo"><input inputMode="numeric" value={f.orden} onChange={set('orden')} style={{ maxWidth: 120 }} /></Campo>
+      </div>
     </Modal>
   );
 }
@@ -212,6 +215,7 @@ function Kardex({ p, onCerrar }) {
 function Importar({ onCerrar }) {
   const { llamar, refrescarCatalogo, avisar } = usePos();
   const [filas, setFilas] = useState(null);
+  const [deSiigo, setDeSiigo] = useState(true);
   const [error, setError] = useState('');
   const [ocupado, setOcupado] = useState(false);
   const leer = async (file) => {
@@ -246,7 +250,8 @@ function Importar({ onCerrar }) {
     try {
       let creados = 0, actualizados = 0;
       for (let i = 0; i < filas.salida.length; i += 500) {
-        const r = await llamar('bpos_importar_productos', { p_filas: filas.salida.slice(i, i + 500) });
+        const lote = filas.salida.slice(i, i + 500).map((x) => (deSiigo && x.codigo ? { ...x, codigo_siigo: x.codigo } : x));
+        const r = await llamar('bpos_importar_productos', { p_filas: lote });
         creados += r.creados; actualizados += r.actualizados;
       }
       await refrescarCatalogo();
@@ -260,6 +265,7 @@ function Importar({ onCerrar }) {
     </>}>
       <p style={{ margin: 0 }}>Sube el listado de productos exportado de Siigo (o cualquier CSV). Reconozco columnas como <b>código</b>, <b>nombre</b>, <b>categoría/grupo</b>, <b>precio</b>, <b>impuesto</b>, <b>%</b> y <b>existencias</b>. Si el código ya existe, se actualiza; si traes existencias, quedan como conteo.</p>
       <input type="file" accept=".csv,text/csv,.txt" onChange={(e) => leer(e.target.files?.[0]).catch((er) => setError(er.message))} />
+      <label className="check"><input type="checkbox" checked={deSiigo} onChange={(e) => setDeSiigo(e.target.checked)} /> Los códigos del archivo son los de Siigo (para la factura electrónica)</label>
       {error && <div className="alerta-txt">{error}</div>}
       {filas && (
         <>

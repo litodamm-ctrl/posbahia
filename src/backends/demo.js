@@ -3,8 +3,9 @@
 import shimSql from './demo-shim.sql?raw';
 import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
+import { armarFactura } from '../server/facturacion-core.js';
 
-const VERSION = 'demo-3';
+const VERSION = 'demo-4';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
 
 function guardar(clave, valor) { try { valor == null ? localStorage.removeItem(clave) : localStorage.setItem(clave, valor); } catch { /* sin almacenamiento */ } }
@@ -93,6 +94,31 @@ export async function crearBackendDemo(onProgreso = () => {}) {
     async salir() { actual = null; guardar(CLAVE_SESION, null); await comoUsuario(null); },
     async cambiarClave() { await rpc('bpos_clave_cambiada'); },
     async gestionUsuarios() { throw new Error('En la demo no se crean usuarios: al publicarlo con Supabase se crean desde aquí.'); },
+    // Facturación electrónica simulada: arma la factura igual que con Siigo, pero no envía nada.
+    async facturacion(datos) {
+      const resultado = async (id, ...args) => (await db.query(
+        'select public.bpos__fe_resultado($1, $2, $3, $4, $5, $6) as r', [id, ...args, ...Array(5 - args.length).fill(null)])).rows[0].r;
+      if (datos.accion === 'estado') return { configurado: true, demo: true, credenciales_siigo: true, clave_supabase: true };
+      if (datos.accion === 'catalogos') {
+        return {
+          documentos: [{ id: 24, nombre: '1 · Factura electrónica de venta (demo)', electronico: true }],
+          vendedores: [{ id: 629, nombre: 'David (demo)' }],
+          impuestos: [{ id: 13156, nombre: 'IVA 19% (demo)', porcentaje: 19 }, { id: 13157, nombre: 'IVA 5% (demo)', porcentaje: 5 }, { id: 7081, nombre: 'Impoconsumo 8% (demo)', porcentaje: 8 }],
+          pagos: [{ id: 5636, nombre: 'Efectivo (demo)' }, { id: 5637, nombre: 'Tarjeta débito/crédito (demo)' }, { id: 5638, nombre: 'Transferencia / Nequi (demo)' }],
+        };
+      }
+      if (datos.accion === 'enviar') {
+        const t = (await db.query('select public.bpos__fe_tomar($1) as r', [datos.cuenta_id])).rows[0].r;
+        if (t.ya_facturada) return { cuenta: t.cuenta };
+        try { armarFactura(t, t.config); } catch (e) {
+          const err = new Error(e.message); err.cuenta = await resultado(datos.cuenta_id, 'error', null, null, null, e.message); throw err;
+        }
+        const n = t.cuenta.numero;
+        return { cuenta: await resultado(datos.cuenta_id, 'aceptada', `demo-${n}`, `FV-DEMO-${n}`, `cufe-demo-${n}`) };
+      }
+      if (datos.accion === 'consultar') return { cuenta: await rpc('bpos_cuenta', { p_cuenta: datos.cuenta_id }) };
+      throw new Error('En la demo no hay PDF de Siigo.');
+    },
     rpc,
     async reiniciar() {
       await db.close?.();

@@ -94,9 +94,22 @@ export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct }) {
           {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
         </>
       )}
-      {cuenta.ref_factura && <R a="Factura" b={cuenta.ref_factura} />}
+      {cuenta.fe_numero ? (
+        <>
+          <hr />
+          <R className="g" a="Factura electrónica" b={cuenta.fe_numero} />
+          {cuenta.fe_cufe && <div className="cufe">CUFE: {cuenta.fe_cufe}</div>}
+        </>
+      ) : cuenta.ref_factura && <R a="Factura" b={cuenta.ref_factura} />}
+      {cerrada && !cuenta.fe_numero && ['pendiente', 'enviando', 'error', 'rechazada'].includes(cuenta.fe_estado) && (
+        <div className="c">Factura electrónica en trámite.</div>
+      )}
       <hr />
-      <div className="c">{cerrada ? 'Documento interno. No es factura electrónica.' : 'Pre-cuenta: no es documento de pago.'}</div>
+      <div className="c">
+        {!cerrada ? 'Pre-cuenta: no es documento de pago.'
+          : cuenta.fe_numero ? 'Soporte de la factura electrónica. La factura oficial llega al correo del cliente o se consulta en Siigo.'
+            : 'Documento interno. No es factura electrónica.'}
+      </div>
       {negocio?.pie && <div className="c">{negocio.pie}</div>}
     </div>
   );

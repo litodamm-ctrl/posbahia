@@ -648,7 +648,8 @@ function billetes(m) {
 }
 
 function CobroModal({ cuenta, onCerrar, onCerrada }) {
-  const { estado, llamar, ponerCuenta, avisar, imprimir, refrescarCatalogo, ir, config } = usePos();
+  const { estado, llamar, ponerCuenta, avisar, imprimir, refrescarCatalogo, ir, config, backend } = usePos();
+  const fe = Boolean(config.facturacion?.activa);
   const [metodo, setMetodo] = useState('efectivo');
   const [monto, setMonto] = useState(cuenta.saldo);
   const [recibido, setRecibido] = useState('');
@@ -657,8 +658,11 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const [cliente, setCliente] = useState(/^Venta rápida/.test(cuenta.nombre) ? '' : cuenta.nombre);
   const [doc, setDoc] = useState(cuenta.cliente_doc || '');
   const [factura, setFactura] = useState('');
+  const [email, setEmail] = useState(cuenta.cliente_email || '');
   const [ticket, setTicket] = useState(true);
   const [ocupado, setOcupado] = useState(false);
+  const [enviando, setEnviando] = useState(false);
+  const emailOk = !email.trim() || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
   const pctCfg = Number(config.propina_pct ?? 10);
   const base = cuenta.subtotal - cuenta.descuento;
 
@@ -695,10 +699,26 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const cerrar = async () => {
     setOcupado(true);
     try {
-      const c = await llamar('bpos_cerrar_cuenta', { p_cuenta: cuenta.id, p_cliente_nombre: cliente.trim() || 'Consumidor final', p_cliente_doc: doc || null, p_ref_factura: factura || null });
+      let c = await llamar('bpos_cerrar_cuenta', {
+        p_cuenta: cuenta.id, p_cliente_nombre: cliente.trim() || 'Consumidor final', p_cliente_doc: doc || null,
+        p_ref_factura: factura || null, p_cliente_email: email.trim() || null,
+      });
       ponerCuenta(c);
       refrescarCatalogo().catch(() => {});
-      avisar(`Cuenta cerrada · comprobante ${c.numero}`);
+      if (c.fe_estado === 'pendiente') {
+        // Factura electrónica: se crea en Siigo y se envía a la DIAN antes de imprimir.
+        setEnviando(true);
+        try {
+          const r = await backend.facturacion({ accion: 'enviar', cuenta_id: c.id });
+          c = r.cuenta || c;
+          avisar(r.aviso || `Factura electrónica ${c.fe_numero || ''} ${c.fe_estado === 'aceptada' ? 'aceptada por la DIAN' : 'enviada'}`.trim());
+        } catch (e) {
+          c = e.cuenta || c;
+          avisar(`Cuenta cerrada, pero la factura electrónica quedó pendiente: ${e.message} Reintenta desde Caja.`, 'error');
+        }
+      } else {
+        avisar(`Cuenta cerrada · comprobante ${c.numero}`);
+      }
       if (ticket) imprimir({ tipo: 'comprobante', datos: c });
       onCerrar(); onCerrada();
     } catch { setOcupado(false); }
@@ -754,14 +774,27 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
           </div>
         ) : (
           <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
-            <div className="tarjeta" style={{ background: '#eef6d6', boxShadow: 'none', borderColor: '#d4e59a' }}><b>Cuenta pagada.</b> Ciérrala para descontar inventario y sacar el comprobante.</div>
+            <div className="tarjeta" style={{ background: '#eef6d6', boxShadow: 'none', borderColor: '#d4e59a' }}>
+              <b>Cuenta pagada.</b> {fe
+                ? 'Al cerrarla se crea la factura electrónica en Siigo y se envía a la DIAN.'
+                : 'Ciérrala para descontar inventario y sacar el comprobante.'}
+            </div>
             <div className="rejilla2">
               <Campo etiqueta="Factura a nombre de"><input value={cliente} onChange={(e) => setCliente(e.target.value)} maxLength={80} placeholder="Consumidor final" /></Campo>
-              <Campo etiqueta="Cédula o NIT"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} placeholder="Opcional" /></Campo>
+              <Campo etiqueta="Cédula o NIT"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} placeholder={fe ? 'Vacío = consumidor final' : 'Opcional'} /></Campo>
             </div>
-            <Campo etiqueta="N° de factura o POS en Siigo (opcional)"><input value={factura} onChange={(e) => setFactura(e.target.value)} maxLength={40} placeholder="Para cuadrar con Siigo" /></Campo>
+            {fe ? (
+              <Campo etiqueta="Correo para enviar la factura (opcional)">
+                <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} maxLength={120} placeholder="cliente@correo.com" />
+              </Campo>
+            ) : (
+              <Campo etiqueta="N° de factura o POS en Siigo (opcional)"><input value={factura} onChange={(e) => setFactura(e.target.value)} maxLength={40} placeholder="Para cuadrar con Siigo" /></Campo>
+            )}
+            {!emailOk && <div className="peq alerta-txt">Revisa el correo.</div>}
             <label className="check"><input type="checkbox" checked={ticket} onChange={(e) => setTicket(e.target.checked)} /> Imprimir comprobante</label>
-            <button className="btn cobrar" disabled={ocupado} onClick={cerrar}>Facturar y cerrar cuenta</button>
+            <button className="btn cobrar" disabled={ocupado || !emailOk} onClick={cerrar}>
+              {enviando ? 'Enviando factura a Siigo…' : fe ? 'Facturar electrónicamente y cerrar' : 'Facturar y cerrar cuenta'}
+            </button>
           </div>
         )}
       </div>

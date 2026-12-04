@@ -5,7 +5,9 @@ import { pesos, fechaHora, hora, metodoNombre, duracion, minutosDesde } from '..
 const DENOMINACIONES = [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50];
 
 export default function Caja() {
-  const { estado, llamar, refrescar, avisar, imprimir, esAdmin, ponerCuenta } = usePos();
+  const { estado, llamar, refrescar, avisar, imprimir, esAdmin, ponerCuenta, config, backend } = usePos();
+  const feActiva = Boolean(config.facturacion?.activa);
+  const [feOcupada, setFeOcupada] = useState(null);
   const [res, setRes] = useState(null);
   const [hist, setHist] = useState([]);
   const [cerradas, setCerradas] = useState([]);
@@ -23,6 +25,33 @@ export default function Caja() {
   }, [llamar, turnoId]);
 
   useEffect(() => { cargar().catch(() => {}); }, [cargar, estado.cuentas.length]);
+
+  // Factura electrónica: enviar o reintentar, consultar el estado en la DIAN y ver el PDF de Siigo.
+  const enviarFactura = async (c) => {
+    setFeOcupada(c.id);
+    try {
+      if (c.fe_estado !== 'pendiente') await llamar('bpos_fe_reintentar', { p_cuenta: c.id });
+      const r = await backend.facturacion({ accion: 'enviar', cuenta_id: c.id });
+      avisar(r.aviso || `Factura ${r.cuenta?.fe_numero || ''} ${r.cuenta?.fe_estado === 'aceptada' ? 'aceptada por la DIAN' : 'enviada'}`.trim(), r.aviso ? 'error' : 'ok');
+    } catch (e) { if (e.cuenta || !/sesión/.test(e.message)) avisar(e.message, 'error'); }
+    finally { setFeOcupada(null); await cargar().catch(() => {}); }
+  };
+  const consultarFactura = async (c) => {
+    setFeOcupada(c.id);
+    try { const r = await backend.facturacion({ accion: 'consultar', cuenta_id: c.id }); avisar(`Estado: ${r.cuenta?.fe_estado === 'aceptada' ? 'aceptada por la DIAN' : r.cuenta?.fe_estado}`); }
+    catch (e) { avisar(e.message, 'error'); }
+    finally { setFeOcupada(null); await cargar().catch(() => {}); }
+  };
+  const pdfFactura = async (c) => {
+    try {
+      const r = await backend.facturacion({ accion: 'pdf', cuenta_id: c.id });
+      if (!r.base64) throw new Error('Siigo no devolvió el PDF.');
+      const bytes = Uint8Array.from(atob(r.base64), (x) => x.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      window.open(url, '_blank', 'noopener');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) { avisar(e.message, 'error'); }
+  };
 
   const abrirTurno = async (base) => {
     await llamar('bpos_abrir_turno', { p_base: base });
@@ -70,17 +99,26 @@ export default function Caja() {
       )}
 
       <section className="tarjeta">
-        <h3 style={{ marginBottom: 10 }}>{cajaListada ? `Cuentas de la caja ${cajaListada.numero}` : 'Cuentas cerradas'}</h3>
+        <div className="fila entre" style={{ marginBottom: 10 }}>
+          <h3>{cajaListada ? `Cuentas de la caja ${cajaListada.numero}` : 'Cuentas cerradas'}</h3>
+          <span className={feActiva ? 'fe-pill' : 'etiqueta'}>Factura electrónica {feActiva ? 'encendida' : 'apagada'}</span>
+        </div>
+        {cerradas.some((c) => ['pendiente', 'error', 'rechazada'].includes(c.fe_estado)) && (
+          <div className="etiqueta roja" style={{ whiteSpace: 'normal', padding: '6px 10px', marginBottom: 10 }}>
+            Hay facturas electrónicas sin enviar o con error. Revísalas en la columna Factura y usa «Reintentar».
+          </div>
+        )}
         {cerradas.length === 0 ? <div className="vacio">Todavía no hay cuentas cerradas en esta caja.</div> : (
           <div className="tabla-wrap"><table className="apilar">
-            <thead><tr><th>N°</th><th>Hora</th><th>Cliente</th><th>Pago</th><th>Factura Siigo</th><th className="n">Total</th><th /></tr></thead>
+            <thead><tr><th>N°</th><th>Hora</th><th>Cliente</th><th>Pago</th><th>Factura</th><th className="n">Total</th><th /></tr></thead>
             <tbody>{cerradas.map((c) => (
               <tr key={c.id} className={c.estado === 'anulada' ? 'inactivo' : ''}>
                 <td data-l="N°">{c.numero ?? '—'}</td>
                 <td data-l="Hora">{fechaHora(c.fecha)}</td>
                 <td data-l="Cliente">{c.cliente}{c.cliente_doc ? <span className="peq suave"> · {c.cliente_doc}</span> : null}{c.estado === 'anulada' && <span className="etiqueta roja" style={{ marginLeft: 6 }}>Anulada</span>}</td>
                 <td data-l="Pago">{(c.metodos || '').split(', ').filter(Boolean).map((m) => metodoNombre[m]).join(', ')}</td>
-                <td data-l="Factura Siigo">{c.ref_factura || (c.estado === 'pagada' ? <button className="btn chico" onClick={() => setModal({ tipo: 'ref', c })}>Anotar</button> : '')}</td>
+                <td data-l="Factura"><EstadoFactura c={c} feActiva={feActiva} esAdmin={esAdmin} ocupada={feOcupada === c.id}
+                  onEnviar={() => enviarFactura(c)} onConsultar={() => consultarFactura(c)} onPdf={() => pdfFactura(c)} onAnotar={() => setModal({ tipo: 'ref', c })} /></td>
                 <td className="n" data-l="Total">{pesos(c.total)}</td>
                 <td data-l="">
                   <div className="fila fin">
@@ -125,10 +163,39 @@ export default function Caja() {
       )}
       {modal?.tipo === 'anular' && (
         <PedirTexto titulo={`Anular comprobante ${modal.c.numero}`} peligro boton="Anular"
-          mensaje="Se devuelve el inventario y los pagos salen de esta caja. Si ya se emitió la factura en Siigo, anúlala allá también."
+          mensaje="Se devuelve el inventario y los pagos salen de esta caja. Si ya tiene factura electrónica, haz la nota crédito en Siigo."
           onCerrar={() => setModal(null)}
           onAceptar={async (m) => { ponerCuenta(await llamar('bpos_anular_cuenta', { p_cuenta: modal.c.id, p_motivo: m })); avisar('Comprobante anulado'); await cargar(); }} />
       )}
+    </div>
+  );
+}
+
+const FE_TEXTO = {
+  pendiente: ['Pendiente', 'ambar'], enviando: ['Enviando…', 'ambar'], enviada: ['En validación DIAN', 'ambar'],
+  aceptada: ['Aceptada DIAN', 'verde'], rechazada: ['Rechazada DIAN', 'roja'], error: ['Error al enviar', 'roja'],
+};
+
+function EstadoFactura({ c, feActiva, esAdmin, ocupada, onEnviar, onConsultar, onPdf, onAnotar }) {
+  if (c.estado !== 'pagada') return c.fe_numero || c.ref_factura || '';
+  const fe = FE_TEXTO[c.fe_estado];
+  if (!fe) {
+    return (
+      <div className="fe-estado">
+        {c.ref_factura ? <span>{c.ref_factura}</span> : <button className="btn chico" onClick={onAnotar}>Anotar n°</button>}
+        {feActiva && esAdmin && !c.ref_factura && <button className="btn chico" disabled={ocupada} onClick={onEnviar}>Facturar en Siigo</button>}
+      </div>
+    );
+  }
+  return (
+    <div className="fe-estado">
+      <span className={`etiqueta ${fe[1]}`}>{c.fe_numero ? `${c.fe_numero} · ` : ''}{fe[0]}</span>
+      {c.fe_error && <span className="fe-error">{c.fe_error}</span>}
+      <div className="fila" style={{ gap: 4 }}>
+        {['pendiente', 'error', 'rechazada', 'enviando'].includes(c.fe_estado) && <button className="btn chico" disabled={ocupada} onClick={onEnviar}>{ocupada ? 'Enviando…' : c.fe_estado === 'pendiente' ? 'Enviar' : 'Reintentar'}</button>}
+        {c.fe_estado === 'enviada' && <button className="btn chico" disabled={ocupada} onClick={onConsultar}>Actualizar</button>}
+        {['enviada', 'aceptada'].includes(c.fe_estado) && <button className="btn chico" onClick={onPdf}>PDF</button>}
+      </div>
     </div>
   );
 }

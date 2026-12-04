@@ -7,6 +7,7 @@ export default function Ajustes() {
   return (
     <div className="pagina">
       <h2>Ajustes</h2>
+      <Facturacion />
       <div className="rejilla2" style={{ alignItems: 'start' }}>
         <Negocio inicial={config.negocio || {}} />
         <Tarifas inicial={config.canchas || {}} />
@@ -17,6 +18,116 @@ export default function Ajustes() {
       </div>
       <Categorias />
     </div>
+  );
+}
+
+const METODOS_FE = [['efectivo', 'Efectivo'], ['tarjeta', 'Tarjeta'], ['nequi', 'Nequi'], ['transferencia', 'Transferencia'], ['daviplata', 'Daviplata'], ['otro', 'Otro']];
+const AREAS_FE = [['canchas', 'Canchas y clases'], ['bar', 'Bar'], ['cafeteria', 'Cafetería'], ['tienda', 'Pro shop'], ['otros', 'Otros']];
+
+/** Selector de un ID de Siigo: lista si ya se conectó, número si no. */
+function IdSiigo({ etiqueta, valor, opciones, onCambio, texto = (o) => o.nombre }) {
+  return (
+    <Campo etiqueta={etiqueta}>
+      {opciones ? (
+        <select value={valor ?? ''} onChange={(e) => onCambio(e.target.value ? Number(e.target.value) : null)}>
+          <option value="">Elegir…</option>
+          {opciones.map((o) => <option key={o.id} value={o.id}>{texto(o)}</option>)}
+          {valor && !opciones.some((o) => o.id === valor) && <option value={valor}>ID {valor} (guardado)</option>}
+        </select>
+      ) : (
+        <input inputMode="numeric" value={valor ?? ''} placeholder="Conecta para elegir" onChange={(e) => onCambio(e.target.value.replace(/\D/g, '') ? Number(e.target.value.replace(/\D/g, '')) : null)} />
+      )}
+    </Campo>
+  );
+}
+
+/** Interruptor y configuración de la factura electrónica con Siigo. */
+function Facturacion() {
+  const { config, catalogo, backend, avisar, refrescarCatalogo, llamar } = usePos();
+  const [f, setF] = useState(() => ({ pagos: {}, impuestos: {}, codigos_area: {}, ...(config.facturacion || {}) }));
+  const [cat, setCat] = useState(null);
+  const [conexion, setConexion] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  useEffect(() => { backend.facturacion({ accion: 'estado' }).then(setConexion).catch((e) => setConexion({ error: e.message })); }, [backend]);
+  const claves = [...new Set(['IVA 19', 'INC 8', ...catalogo.productos.filter((p) => p.activo && Number(p.impuesto_pct) > 0).map((p) => `${p.impuesto} ${Number(p.impuesto_pct)}`)])];
+  const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
+  const setDe = (grupo, k, v) => setF((x) => ({ ...x, [grupo]: { ...(x[grupo] || {}), [k]: v } }));
+  const listo = Boolean(f.documento_id && f.vendedor_id && f.pagos?.efectivo);
+  const guardar = async (cambios = {}) => {
+    const nuevo = { ...f, ...cambios };
+    await llamar('bpos_guardar_config', { p_clave: 'facturacion', p_valor: nuevo });
+    setF(nuevo); await refrescarCatalogo();
+    avisar(cambios.activa === true ? 'Facturación electrónica encendida' : cambios.activa === false ? 'Facturación electrónica apagada' : 'Configuración guardada');
+  };
+  const conectar = async () => {
+    setOcupado(true);
+    try { setCat(await backend.facturacion({ accion: 'catalogos' })); avisar('Conectado con Siigo'); }
+    catch (e) { avisar(e.message, 'error'); } finally { setOcupado(false); }
+  };
+  return (
+    <section className="tarjeta fe" style={{ display: 'grid', gap: 14 }}>
+      <div className="fila entre">
+        <div>
+          <h3>Facturación electrónica (Siigo)</h3>
+          <div className="peq suave">Al cerrar cada cuenta se crea la factura en Siigo y se envía a la DIAN. Apágala para trabajar solo con comprobantes internos.</div>
+        </div>
+        <button className={`interruptor ${f.activa ? 'on' : ''}`} role="switch" aria-checked={Boolean(f.activa)} disabled={!f.activa && !listo}
+          onClick={() => guardar({ activa: !f.activa }).catch(() => {})}>
+          <i /><span>{f.activa ? 'Encendida' : 'Apagada'}</span>
+        </button>
+      </div>
+      {!f.activa && !listo && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>Para encenderla: conecta con Siigo, elige tipo de documento, vendedor y medios de pago, y guarda.</div>}
+      <div className="fila entre conexion">
+        <span className="peq">
+          {conexion == null ? 'Revisando la conexión…'
+            : conexion.error ? <span className="alerta-txt">{conexion.error}</span>
+              : conexion.demo ? 'Modo demo: la conexión con Siigo es simulada.'
+                : conexion.configurado ? <span className="ok-txt">Netlify tiene las credenciales de Siigo.</span>
+                  : <span className="alerta-txt">Faltan en Netlify: {[!conexion.credenciales_siigo && 'SIIGO_USERNAME, SIIGO_ACCESS_KEY y SIIGO_PARTNER_ID', !conexion.clave_supabase && 'SUPABASE_SECRET_KEY'].filter(Boolean).join(' y ')}.</span>}
+        </span>
+        <button className="btn" disabled={ocupado} onClick={conectar}>{ocupado ? 'Conectando…' : cat ? 'Recargar listas de Siigo' : 'Conectar con Siigo'}</button>
+      </div>
+      <div className="rejilla2">
+        <IdSiigo etiqueta="Tipo de documento (factura de venta)" valor={f.documento_id} opciones={cat?.documentos} onCambio={(v) => set('documento_id', v)}
+          texto={(o) => `${o.nombre}${o.electronico ? ' · electrónica' : ''}`} />
+        <IdSiigo etiqueta="Vendedor" valor={f.vendedor_id} opciones={cat?.vendedores} onCambio={(v) => set('vendedor_id', v)} />
+      </div>
+      <div>
+        <b className="peq">Impuestos</b>
+        <div className="rejilla3">
+          {claves.map((k) => (
+            <IdSiigo key={k} etiqueta={`${k}%`} valor={f.impuestos?.[k]} opciones={cat?.impuestos} onCambio={(v) => setDe('impuestos', k, v)}
+              texto={(o) => `${o.nombre}${o.porcentaje != null ? ` (${o.porcentaje}%)` : ''}`} />
+          ))}
+        </div>
+      </div>
+      <div>
+        <b className="peq">Medios de pago</b>
+        <div className="rejilla3">
+          {METODOS_FE.map(([k, n]) => <IdSiigo key={k} etiqueta={n} valor={f.pagos?.[k]} opciones={cat?.pagos} onCambio={(v) => setDe('pagos', k, v)} />)}
+        </div>
+      </div>
+      <div>
+        <b className="peq">Códigos de producto en Siigo</b>
+        <p className="peq suave" style={{ margin: '2px 0 8px' }}>Cada producto usa su «Código en Siigo» (Inventario). Si no tiene, se usa el del área y, si no, el genérico.</p>
+        <div className="rejilla3">
+          {AREAS_FE.map(([k, n]) => <Campo key={k} etiqueta={n}><input value={f.codigos_area?.[k] || ''} onChange={(e) => setDe('codigos_area', k, e.target.value.trim())} placeholder="Código Siigo" /></Campo>)}
+          <Campo etiqueta="Genérico"><input value={f.codigo_generico || ''} onChange={(e) => set('codigo_generico', e.target.value.trim())} placeholder="Código Siigo" /></Campo>
+        </div>
+      </div>
+      <div className="rejilla2">
+        <Campo etiqueta="Cliente sin documento (consumidor final)"><input value={f.consumidor_final || ''} onChange={(e) => set('consumidor_final', e.target.value.replace(/\D/g, ''))} placeholder="222222222222" /></Campo>
+        <div style={{ display: 'grid', alignContent: 'end' }}>
+          <label className="check"><input type="checkbox" checked={f.precios_con_impuesto !== false} onChange={(e) => set('precios_con_impuesto', e.target.checked)} /> Precios con impuesto incluido</label>
+        </div>
+      </div>
+      <div className="fila">
+        <label className="check"><input type="checkbox" checked={f.enviar_dian !== false} onChange={(e) => set('enviar_dian', e.target.checked)} /> Enviar a la DIAN al crearla</label>
+        <label className="check"><input type="checkbox" checked={f.enviar_correo !== false} onChange={(e) => set('enviar_correo', e.target.checked)} /> Enviar por correo al cliente</label>
+        <label className="check"><input type="checkbox" checked={f.crear_clientes !== false} onChange={(e) => set('crear_clientes', e.target.checked)} /> Crear en Siigo los clientes nuevos</label>
+      </div>
+      <div className="fila fin"><button className="btn primario" onClick={() => guardar().catch(() => {})}>Guardar configuración</button></div>
+    </section>
   );
 }
 

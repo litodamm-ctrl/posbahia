@@ -6,6 +6,22 @@ export function crearBackendSupabase(url, clave) {
   const sb = createClient(url, clave, {
     auth: { persistSession: true, autoRefreshToken: true, storageKey: 'bahia-pos-auth' },
   });
+  // Llama una función de Netlify con la sesión del usuario.
+  async function llamarFuncion(nombre, datos) {
+    const { data } = await sb.auth.getSession();
+    let r;
+    try {
+      r = await fetch(`/.netlify/functions/${nombre}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${data.session?.access_token || ''}` },
+        body: JSON.stringify(datos),
+      });
+    } catch { throw new Error('No se pudo conectar con el servidor.'); }
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 404 && !j.error) throw new Error(`La función ${nombre} no está publicada en Netlify.`);
+    if (!r.ok) { const e = new Error(j.error || 'No se pudo completar.'); e.cuenta = j.cuenta; throw e; }
+    return j;
+  }
   const correo = (u) => (u.includes('@') ? u.trim().toLowerCase() : `${u.trim().toLowerCase()}@${DOMINIO_USUARIOS}`);
   return {
     modo: 'supabase',
@@ -26,21 +42,8 @@ export function crearBackendSupabase(url, clave) {
       if (error) throw new Error(error.message);
       await this.rpc('bpos_clave_cambiada');
     },
-    async gestionUsuarios(datos) {
-      const { data } = await sb.auth.getSession();
-      let r;
-      try {
-        r = await fetch('/.netlify/functions/usuarios', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', Authorization: `Bearer ${data.session?.access_token || ''}` },
-          body: JSON.stringify(datos),
-        });
-      } catch { throw new Error('No se pudo conectar con el servidor.'); }
-      const j = await r.json().catch(() => ({}));
-      if (r.status === 404) throw new Error('La función de usuarios no está publicada en Netlify.');
-      if (!r.ok) throw new Error(j.error || 'No se pudo completar.');
-      return j;
-    },
+    async gestionUsuarios(datos) { return llamarFuncion('usuarios', datos); },
+    async facturacion(datos) { return llamarFuncion('facturacion', datos); },
     async rpc(nombre, args = {}) {
       const { data, error } = await sb.rpc(nombre, args);
       if (error) {

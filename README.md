@@ -2,9 +2,7 @@
 
 Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería, el pro shop y las canchas. React + Vite, datos en **Supabase**, publicado en **Netlify**.
 
-**Fase 1 (esta versión):** cuentas abiertas, caja, inventario, reportes y ticket térmico. Emite **comprobantes internos**, no factura electrónica: mientras no esté la fase 2, el documento legal ante la DIAN sigue saliendo de Siigo. El POS guarda el número de la factura de Siigo en cada cuenta para cuadrar.
-
-**Fase 2 (pendiente):** enviar cada cuenta cerrada a Siigo Nube por API como factura o documento POS electrónico.
+**Facturación electrónica con interruptor:** encendida, cada cuenta que se cierra se crea como factura en Siigo Nube por API y se envía a la DIAN. Apagada, el POS emite comprobantes internos y el número de la factura de Siigo se puede anotar a mano.
 
 ## Qué hace
 
@@ -50,7 +48,8 @@ Se puede usar el proyecto del club (**Bahia Padel Project**): todas las tablas e
    | `VITE_SUPABASE_URL` | Supabase → Project Settings → API → Project URL |
    | `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase → API Keys → **Publishable key** (`sb_publishable_…`) o la `anon` antigua |
 
-   | `SUPABASE_SECRET_KEY` | Supabase → API Keys → **Secret key** (`sb_secret_…`). Márcala como secreta. Solo la usa la función de Netlify para crear usuarios; nunca llega al navegador. |
+   | `SUPABASE_SECRET_KEY` | Supabase → API Keys → **Secret key** (`sb_secret_…`). Márcala como secreta. Solo la usan las funciones de Netlify (usuarios y factura electrónica); nunca llega al navegador. |
+   | `SIIGO_USERNAME`, `SIIGO_ACCESS_KEY`, `SIIGO_PARTNER_ID` | Solo si vas a usar factura electrónica (ver abajo). Secretas. |
 
    Las dos primeras son públicas: la seguridad la dan las funciones `bpos_*` y el RLS.
 3. Deploy. Entra con `david` y la clave temporal; los demás usuarios se crean desde **Ajustes → Usuarios**.
@@ -85,9 +84,21 @@ El ticket se imprime desde el navegador. En el PC de caja:
 
 Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
 
-## Fase 2: Siigo
+## Facturación electrónica (Siigo)
 
-Siigo Nube tiene API de facturación (Siigo Nube → Alianzas → **Mi credencial API**), disponible en sus planes con API. Siigo POS y Siigo Nube son productos distintos: confirma qué plan tienes. El plan es una función de Netlify que, al cerrar una cuenta, la envíe a Siigo y guarde el número en `ref_factura`.
+**Requisitos:** Siigo Nube con acceso a la API (Siigo POS es otro producto) y la facturación electrónica habilitada en Siigo con su resolución vigente.
+
+1. En Siigo Nube → **Alianzas → Mi credencial API**: crea la aplicación (tipo desarrollo propio) y copia el **usuario API**, la **access key** y el **Partner-Id**.
+2. En Netlify (variables secretas): `SIIGO_USERNAME`, `SIIGO_ACCESS_KEY`, `SIIGO_PARTNER_ID` y `SUPABASE_SECRET_KEY`. Vuelve a publicar.
+3. En el POS → **Ajustes → Facturación electrónica**: **Conectar con Siigo**, elige tipo de documento (factura de venta electrónica), vendedor, el impuesto de Siigo para cada tarifa (IVA 19 %, INC 8 %…) y el medio de pago de Siigo para cada uno del POS. Pon los códigos de producto de Siigo (por producto en Inventario, por área o uno genérico). **Guardar**.
+4. Prende el interruptor. Recomendado: primero desmarca «Enviar a la DIAN al crearla», cierra una cuenta de prueba, revísala en Siigo y luego vuelve a marcarlo.
+
+**Cómo funciona:**
+- Al **Facturar electrónicamente y cerrar**, el POS crea la factura en Siigo (con una clave de idempotencia, así un reintento nunca la duplica) y la envía a la DIAN; el comprobante impreso lleva el número y el CUFE.
+- Sin cédula/NIT va a consumidor final (`222222222222`). Con documento, si el cliente no existe en Siigo se crea; con correo, Siigo le envía la factura.
+- La propina no se factura (no es ingreso del negocio); los descuentos se reparten en las líneas.
+- En **Caja**, la columna Factura muestra el estado (aceptada, en validación, rechazada, error) con **Reintentar**, **Actualizar** y **PDF**. Las cuentas cerradas con la facturación apagada se pueden facturar después (administrador).
+- Anular una cuenta ya facturada no anula la factura: haz la nota crédito en Siigo.
 
 ## Desarrollo
 
@@ -112,8 +123,8 @@ src/ui/Reportes.jsx      reportes y exportación
 src/ui/Ajustes.jsx       ticket, tarifas, caja, categorías, usuarios
 src/ui/Ticket.jsx        tickets térmicos
 src/backends/            Supabase y demo (PGlite)
-src/server/              lógica de la función de usuarios
-netlify/functions/       función de Netlify para crear usuarios y restablecer claves
+src/server/              lógica de las funciones (usuarios y facturación con Siigo)
+netlify/functions/       funciones de Netlify: usuarios, facturacion
 public/                  íconos y manifiesto para instalar la app
 tests/                   pruebas del esquema (incluida la migración desde la v2) y de la función de usuarios
 ```

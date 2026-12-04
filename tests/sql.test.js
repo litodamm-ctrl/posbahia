@@ -433,3 +433,58 @@ test('registrar usuarios: solo la clave secreta (service_role) puede', async () 
   assert.equal(r.rows[0].r.usuario, 'nuevo');
   await db.exec('reset role');
 });
+
+test('facturación electrónica: interruptor, cola de envío y resultado', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  assert.equal(cat.config.facturacion.activa, false, 'arranca apagada');
+  const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
+  await rpc('bpos_guardar_producto', { p: { ...cerveza, codigo_siigo: 'CERV01' } });
+  await rechaza(rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: { activa: true } }), /tipo de documento/);
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+
+  const vender = async (nombre) => {
+    let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre, p_doc: '1047382910' });
+    c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
+    c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
+    return rpc('bpos_cerrar_cuenta', { p_cuenta: c.id, p_cliente_email: 'Juan@Correo.com ' });
+  };
+  let apagada = await vender('Con la FE apagada');
+  assert.equal(apagada.fe_estado, 'no_aplica');
+  assert.equal(apagada.cliente_email, 'juan@correo.com');
+
+  const cfg = { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 5636 }, impuestos: { 'INC 8': 7081 } };
+  await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: cfg });
+  await comoUsuario(CAJERO.id);
+  const c = await vender('Juan Pérez');
+  assert.equal(c.fe_estado, 'pendiente');
+
+  // La función de Netlify (service_role) la toma y guarda el resultado
+  await db.exec('set role service_role');
+  const tomada = (await db.query(`select public.bpos__fe_tomar($1) as r`, [c.id])).rows[0].r;
+  assert.equal(tomada.ya_facturada, false);
+  assert.equal(tomada.items[0].codigo_siigo, 'CERV01');
+  assert.equal(tomada.config.documento_id, 24);
+  await assert.rejects(db.query(`select public.bpos__fe_tomar($1)`, [c.id]), /se está enviando/);
+  const r = (await db.query(`select public.bpos__fe_resultado($1, 'aceptada', 'guid-1', 'FV-1-881', 'cufe123') as r`, [c.id])).rows[0].r;
+  assert.equal(r.fe_numero, 'FV-1-881');
+  assert.equal(r.ref_factura, 'FV-1-881');
+  const otra = (await db.query(`select public.bpos__fe_tomar($1) as r`, [c.id])).rows[0].r;
+  assert.equal(otra.ya_facturada, true, 'no se factura dos veces');
+  await db.exec('reset role');
+
+  // El navegador no puede llamar las funciones internas
+  await db.exec('set role authenticated');
+  await assert.rejects(db.query(`select public.bpos__fe_resultado($1, 'aceptada')`, [c.id]), /permission denied/);
+  await db.exec('reset role');
+
+  // Cuenta cerrada con la FE apagada: solo el admin la manda a facturar
+  await rechaza(rpc('bpos_fe_reintentar', { p_cuenta: apagada.id }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const re = await rpc('bpos_fe_reintentar', { p_cuenta: apagada.id });
+  assert.equal(re.fe_estado, 'pendiente');
+  await rechaza(rpc('bpos_fe_reintentar', { p_cuenta: c.id }), /ya tiene factura/);
+  const lista = await rpc('bpos_cuentas_cerradas', { p_turno: (await rpc('bpos_estado')).turno.id });
+  assert.ok(lista.some((x) => x.fe_numero === 'FV-1-881'));
+});

@@ -237,6 +237,7 @@ function Pos({ backend, onSalir }) {
                 <button key={v.id} className="tab" aria-current={actual === v.id ? 'page' : undefined} onClick={() => ir(v.id)}>{v.texto}</button>
               ))}
             </nav>
+            {ctx.config.facturacion?.activa && <span className="fe-pill" title="Facturación electrónica encendida">FE</span>}
             <button className={`estado-caja ${estado.turno ? '' : 'cerrada'}`} onClick={() => ir('caja')}>
               <i />{estado.turno ? `Caja ${estado.turno.numero} abierta` : 'Caja cerrada'}
             </button>

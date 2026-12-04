@@ -429,9 +429,7 @@ function Catalogo({ catalogo, onElegir }) {
     <section style={{ display: 'grid', gap: 12, alignContent: 'start' }} aria-label="Productos">
       <input type="search" placeholder="Buscar producto o código…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Buscar producto" />
       <div className="chips" role="group" aria-label="Categorías">
-        {top.length > 0 && (
-          <button className="chip" aria-pressed={cat === 'top'} onClick={() => setCat('top')} title="Los que más se piden en los últimos 30 días">★ Más vendidos</button>
-        )}
+        <button className="chip" aria-pressed={cat === 'top'} onClick={() => setCat('top')} title="Los que más se piden en los últimos 30 días">★ Más vendidos</button>
         <button className="chip" aria-pressed={cat === 'todo'} onClick={() => setCat('todo')}>Todo</button>
         {cats.map((c) => (
           <button key={c.id} className="chip" aria-pressed={cat === c.id} onClick={() => setCat(c.id)}><i style={{ background: c.color }} />{c.nombre}</button>
@@ -450,7 +448,9 @@ function Catalogo({ catalogo, onElegir }) {
             </button>
           );
         })}
-        {lista.length === 0 && <div className="vacio">Sin productos{q ? ` para «${q}»` : ''}.</div>}
+        {lista.length === 0 && (cat === 'top' && !q
+          ? <div className="vacio">Todavía no hay ventas cobradas. Aquí salen los 15 productos que más se piden: se arma solo con cada cuenta que se cobra.</div>
+          : <div className="vacio">Sin productos{q ? ` para «${q}»` : ''}.</div>)}
       </div>
     </section>
   );

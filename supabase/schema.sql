@@ -527,15 +527,35 @@ begin
                            from public.bpos_cuentas c where c.estado = 'abierta'), '[]'::jsonb));
 end $$;
 
+-- Productos más vendidos: en cuántas cuentas cobradas aparecieron (una jarra de 8 cervezas es un pedido),
+-- luego unidades. Últimos 30 días; con poco historial, desde el comienzo.
+create or replace function public.bpos__mas_vendidos(p_desde timestamptz, p_limite int)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', x.producto_id, 'veces', x.veces, 'unidades', x.unidades)
+                            order by x.veces desc, x.unidades desc, x.nombre), '[]'::jsonb)
+    from (select i.producto_id, p.nombre, count(distinct i.cuenta_id) as veces, sum(i.cantidad) as unidades
+            from public.bpos_cuentas c
+            join public.bpos_items i on i.cuenta_id = c.id and not i.anulado
+            join public.bpos_productos p on p.id = i.producto_id and p.activo
+           where c.estado = 'pagada' and (p_desde is null or c.cerrada_en >= p_desde)
+           group by i.producto_id, p.nombre
+           order by count(distinct i.cuenta_id) desc, sum(i.cantidad) desc, p.nombre
+           limit p_limite) x
+$$;
+
 create or replace function public.bpos_catalogo()
 returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare v_uid uuid := public.bpos__exigir();
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_top jsonb := public.bpos__mas_vendidos(now() - interval '30 days', 15);
 begin
+  if jsonb_array_length(v_top) < 5 then v_top := public.bpos__mas_vendidos(null, 15); end if;
   return jsonb_build_object(
     'config', coalesce((select jsonb_object_agg(clave, valor) from public.bpos_config), '{}'::jsonb),
     'categorias', coalesce((select jsonb_agg(to_jsonb(c) order by c.orden, c.nombre) from public.bpos_categorias c), '[]'::jsonb),
     'productos', coalesce((select jsonb_agg(to_jsonb(p) order by p.orden, p.nombre) from public.bpos_productos p), '[]'::jsonb),
-    'mesas', coalesce((select jsonb_agg(to_jsonb(m) order by m.orden, m.nombre) from public.bpos_mesas m), '[]'::jsonb));
+    'mesas', coalesce((select jsonb_agg(to_jsonb(m) order by m.orden, m.nombre) from public.bpos_mesas m), '[]'::jsonb),
+    'mas_vendidos', v_top);
 end $$;
 
 create or replace function public.bpos_cuenta(p_cuenta uuid)

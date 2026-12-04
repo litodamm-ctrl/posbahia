@@ -694,3 +694,31 @@ test('importa clientes del Padel Manager (directorio y reservas pagadas) sin dup
   assert.equal(r2.nuevos, 0);
   assert.equal(r2.actualizados, 3);
 });
+
+test('el catálogo trae los productos más vendidos: por cuentas en que aparecen, sin inactivos', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  let cat = await rpc('bpos_catalogo');
+  assert.deepEqual(cat.mas_vendidos, [], 'sin ventas no hay lista');
+  const prod = (codigo) => cat.productos.find((p) => p.codigo === codigo);
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  const vender = async (items) => {
+    let c = await rpc('bpos_abrir_cuenta', {});
+    for (const [codigo, q] of items) c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: prod(codigo).id, p_cantidad: q });
+    c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
+    await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  };
+  await vender([['BAR-001', 8], ['CAF-002', 1]]);            // jarra: 8 cervezas en una cuenta
+  await vender([['CAF-002', 1], ['CAF-010', 1]]);
+  await vender([['CAF-002', 2], ['CAF-010', 1], ['BAR-012', 1]]);
+  let c = await rpc('bpos_abrir_cuenta', { p_nombre: 'Abierta' });
+  await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: prod('BAR-001').id, p_cantidad: 20 }); // sin cobrar: no cuenta
+  cat = await rpc('bpos_catalogo');
+  const nombres = (l) => l.map((t) => cat.productos.find((p) => p.id === t.id).codigo);
+  assert.deepEqual(nombres(cat.mas_vendidos), ['CAF-002', 'CAF-010', 'BAR-001', 'BAR-012']);
+  assert.deepEqual([cat.mas_vendidos[0].veces, Number(cat.mas_vendidos[0].unidades)], [3, 4]);
+
+  await rpc('bpos_guardar_producto', { p: { ...prod('CAF-010'), activo: false } });
+  cat = await rpc('bpos_catalogo');
+  assert.ok(!nombres(cat.mas_vendidos).includes('CAF-010'), 'los inactivos no salen');
+});

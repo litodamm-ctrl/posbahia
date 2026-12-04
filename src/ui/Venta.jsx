@@ -410,20 +410,28 @@ function Totales({ c }) {
 }
 
 function Catalogo({ catalogo, onElegir }) {
-  const [cat, setCat] = useState('todo');
+  const top = catalogo.mas_vendidos || [];
+  // Arranca en «Más vendidos» si ya hay ventas; si no, en «Todo».
+  const [cat, setCat] = useState(() => (top.length ? 'top' : 'todo'));
   const [q, setQ] = useState('');
   const cats = catalogo.categorias.filter((c) => c.activo);
   const colorDe = useMemo(() => Object.fromEntries(catalogo.categorias.map((c) => [c.id, c.color])), [catalogo.categorias]);
   const norm = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const ordenCat = useMemo(() => Object.fromEntries(catalogo.categorias.map((c) => [c.id, c.orden ?? 0])), [catalogo.categorias]);
-  const lista = catalogo.productos.filter((p) => p.activo
-    && (cat === 'todo' || p.categoria_id === cat)
-    && (!q || norm(p.nombre).includes(norm(q)) || (p.codigo && norm(p.codigo).includes(norm(q)))))
-    .sort((a, b) => (ordenCat[a.categoria_id] ?? 99) - (ordenCat[b.categoria_id] ?? 99) || a.orden - b.orden || a.nombre.localeCompare(b.nombre));
+  const porId = useMemo(() => Object.fromEntries(catalogo.productos.map((p) => [p.id, p])), [catalogo.productos]);
+  const lista = cat === 'top' && !q
+    ? top.map((t) => porId[t.id]).filter((p) => p?.activo)
+    : catalogo.productos.filter((p) => p.activo
+      && (q || cat === 'todo' || cat === 'top' || p.categoria_id === cat)
+      && (!q || norm(p.nombre).includes(norm(q)) || (p.codigo && norm(p.codigo).includes(norm(q)))))
+      .sort((a, b) => (ordenCat[a.categoria_id] ?? 99) - (ordenCat[b.categoria_id] ?? 99) || a.orden - b.orden || a.nombre.localeCompare(b.nombre));
   return (
     <section style={{ display: 'grid', gap: 12, alignContent: 'start' }} aria-label="Productos">
       <input type="search" placeholder="Buscar producto o código…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Buscar producto" />
       <div className="chips" role="group" aria-label="Categorías">
+        {top.length > 0 && (
+          <button className="chip" aria-pressed={cat === 'top'} onClick={() => setCat('top')} title="Los que más se piden en los últimos 30 días">★ Más vendidos</button>
+        )}
         <button className="chip" aria-pressed={cat === 'todo'} onClick={() => setCat('todo')}>Todo</button>
         {cats.map((c) => (
           <button key={c.id} className="chip" aria-pressed={cat === c.id} onClick={() => setCat(c.id)}><i style={{ background: c.color }} />{c.nombre}</button>

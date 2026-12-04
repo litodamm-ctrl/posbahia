@@ -1,22 +1,34 @@
-import { pesos, fechaLarga, metodoNombre, num, hora } from '../lib/format.js';
+import { pesos, fechaLarga, metodoNombre, num, hora, TZ } from '../lib/format.js';
+import { impuestosIncluidos } from '../lib/totales.js';
 
 const TIPO_TICKET = { precuenta: 'Pre-cuenta cancelada', comprobante: 'Comprobante anulado' };
-import { impuestosIncluidos } from '../lib/totales.js';
 
 const R = ({ a, b, className }) => {
   const sub = typeof a === 'string' && a.startsWith('  ');
   return <div className={`r ${className || ''} ${sub ? 'sub' : ''}`}><span>{sub ? a.trimStart() : a}</span><span>{b}</span></div>;
 };
 
+/** Dato con la etiqueta en negrilla, como en la factura: «Cliente: CLIENTE FINAL». */
+const D = ({ k, v }) => (v || v === 0 ? <div className="d"><b>{k}:</b> {v}</div> : null);
+
+/** 25/11/2026 05:07:56 p. m. (hora de Bogotá). */
+export function fechaFactura(iso) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(iso ? new Date(iso) : new Date()).map((x) => [x.type, x.value]));
+  const h = Number(p.hour);
+  return `${p.day}/${p.month}/${p.year} ${String(h % 12 || 12).padStart(2, '0')}:${p.minute}:${p.second} ${h < 12 ? 'a. m.' : 'p. m.'}`;
+}
+
 function Cabecera({ negocio }) {
   return (
-    <>
+    <div className="cab">
       <div className="c t">{negocio?.nombre || 'Bahía Pádel'}</div>
-      {negocio?.nit && <div className="c">NIT {negocio.nit}</div>}
-      {negocio?.direccion && <div className="c">{negocio.direccion}</div>}
-      {negocio?.telefono && <div className="c">Tel. {negocio.telefono}</div>}
-      <hr />
-    </>
+      {negocio?.nit && <div className="c">NIT/Doc: {negocio.nit}</div>}
+      {negocio?.direccion && <div className="c">Dir.: {negocio.direccion}</div>}
+      {negocio?.telefono && <div className="c">Tel.: {negocio.telefono}</div>}
+      {negocio?.web && <div className="c">{negocio.web}</div>}
+    </div>
   );
 }
 
@@ -34,82 +46,89 @@ function consolidar(items) {
   return out;
 }
 
+/** Tabla Und · Producto · Precio · Total. Una línea con valor convenido o compartido va como 1 unidad por su valor. */
 function Lineas({ items }) {
-  return consolidar(items).map((i) => (
-    <div className="it" key={i.id}>
-      {i.importe_manual != null ? (
-        <>
-          <div>{i.nombre}</div>
-          <R a={`  ${i.nota?.startsWith('Compartido') || i.nota?.includes('Dividido') ? 'parte compartida' : 'valor convenido'}`} b={pesos(i.importe)} />
-        </>
-      ) : (
-        <>
-          <div>{num(i.cantidad)} x {i.nombre}</div>
-          <R a={`  @ ${pesos(i.precio)}`} b={pesos(i.importe)} />
-        </>
-      )}
+  return (
+    <div className="tabla-tk">
+      <div className="fila-tk enc"><span>Und</span><span>Producto</span><span className="n precio">Precio</span><span className="n">Total</span></div>
+      {consolidar(items).map((i) => {
+        const manual = i.importe_manual != null;
+        const nota = manual ? (i.nota?.startsWith('Compartido') || i.nota?.includes('Dividido') ? ' (parte compartida)' : ' (valor convenido)') : '';
+        return (
+          <div className="fila-tk" key={i.id}>
+            <span>{manual ? 1 : num(i.cantidad)}</span>
+            <span className="pn">{i.nombre}{nota}</span>
+            <span className="n precio">{pesos(manual ? i.importe : i.precio)}</span>
+            <span className="n">{pesos(i.importe)}</span>
+          </div>
+        );
+      })}
     </div>
-  ));
+  );
 }
 
+const medios = (pagos) => [...new Set(pagos.map((p) => metodoNombre[p.metodo] || p.metodo))].join(', ');
+
 /** tipo: 'precuenta' (la cuenta abierta del cliente) o 'comprobante' (cuenta cerrada). */
-export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct }) {
+export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct, consumidorFinal = '222222222222' }) {
   const cerrada = tipo === 'comprobante';
   const imp = impuestosIncluidos(cuenta.items, cuenta.descuento);
   const sugerida = Math.round((cuenta.subtotal - cuenta.descuento) * (propinaPct || 0) / 100);
-  const cliente = cerrada ? (cuenta.cliente_nombre || cuenta.nombre) : cuenta.nombre;
   const mostrarPropina = !cerrada && cuenta.propina === 0 && sugerida > 0;
+  const nombre = (cerrada ? cuenta.cliente_nombre || cuenta.nombre : cuenta.nombre) || '';
+  const sinCliente = !cuenta.cliente_doc && (!nombre || /^(consumidor final|venta rápida)/i.test(nombre));
+  const titulo = !cerrada ? ['Pre-cuenta', null]
+    : cuenta.fe_numero ? ['Factura Electrónica de Venta', `No. ${cuenta.fe_numero}`]
+      : ['Comprobante de Venta', `No. ${String(cuenta.numero ?? '').padStart(6, '0')}`];
+  const aPagar = !cerrada && cuenta.pagado > 0 ? cuenta.saldo : cuenta.total;
+  const conAjustes = cuenta.descuento > 0 || cuenta.propina > 0;
   return (
     <div className={`tk ${papel === '58' ? 'p58' : ''}`}>
       <Cabecera negocio={negocio} />
-      <div className="c t">{cerrada ? `COMPROBANTE N° ${String(cuenta.numero ?? '').padStart(6, '0')}` : 'PRE-CUENTA'}</div>
-      <div className="c">{fechaLarga(cerrada ? cuenta.cerrada_en : undefined)}</div>
-      <R a="Cliente" b={cliente} />
-      {cuenta.cliente_doc && <R a="CC/NIT" b={cuenta.cliente_doc} />}
-      <R a="Atendió" b={(cerrada ? cuenta.cerrada_por : cuenta.abierta_por) || ''} />
-      <hr />
+      <div className="datos">
+        <div className="d"><b>{titulo[0]}{titulo[1] ? ':' : ''}</b>{titulo[1] ? ` ${titulo[1]}` : ''}</div>
+        <D k="Fecha" v={fechaFactura(cerrada ? cuenta.cerrada_en : undefined)} />
+        <D k="Cliente" v={sinCliente ? 'CLIENTE FINAL' : nombre.toUpperCase()} />
+        <D k="Documento" v={cuenta.cliente_doc || (cerrada ? consumidorFinal : null)} />
+        {cerrada && cuenta.pagos.length > 0 && <D k="Medio de pago" v={medios(cuenta.pagos)} />}
+        {cerrada && <D k="Forma de pago" v="Contado" />}
+        <D k="Vendedor" v={(cerrada ? cuenta.cerrada_por : cuenta.abierta_por) || ''} />
+      </div>
       <Lineas items={cuenta.items} />
-      <hr />
-      <R a="Subtotal" b={pesos(cuenta.subtotal)} />
-      {cuenta.descuento > 0 && <R a={`Descuento${cuenta.descuento_motivo ? ` (${cuenta.descuento_motivo})` : ''}`} b={`-${pesos(cuenta.descuento)}`} />}
-      {cuenta.propina > 0 && <R a="Propina voluntaria" b={pesos(cuenta.propina)} />}
-      <R className="g" a="TOTAL" b={pesos(cuenta.total)} />
-      {mostrarPropina && (
-        <>
-          <R a={`Propina sugerida ${propinaPct}%`} b={pesos(sugerida)} />
-          <R a="Total con propina" b={pesos(cuenta.total + sugerida)} />
-          <div className="c peq">La propina es voluntaria. Puede aceptarla, rechazarla o cambiar el valor.</div>
-        </>
-      )}
-      {cuenta.pagos.length > 0 && <hr />}
-      {cuenta.pagos.map((p) => (
-        <div key={p.id}>
-          <R a={(cerrada ? '' : 'Abono ') + metodoNombre[p.metodo] + (p.referencia ? ` ${p.referencia}` : '')} b={pesos(p.monto)} />
-          {p.metodo === 'efectivo' && p.cambio > 0 && <R a="  Recibido / cambio" b={`${pesos(p.recibido)} / ${pesos(p.cambio)}`} />}
+      {conAjustes && (
+        <div className="ajustes">
+          <R a="Subtotal" b={pesos(cuenta.subtotal)} />
+          {cuenta.descuento > 0 && <R a={`Descuento${cuenta.descuento_motivo ? ` (${cuenta.descuento_motivo})` : ''}`} b={`-${pesos(cuenta.descuento)}`} />}
+          {cuenta.propina > 0 && <R a="Propina voluntaria" b={pesos(cuenta.propina)} />}
         </div>
+      )}
+      {!cerrada && cuenta.pagos.map((p) => <R key={p.id} a={`Abono ${metodoNombre[p.metodo]}${p.referencia ? ` ${p.referencia}` : ''}`} b={`-${pesos(p.monto)}`} />)}
+      <div className="c valor-et">VALOR A PAGAR:</div>
+      <div className="c valor">{pesos(aPagar)}</div>
+      {mostrarPropina && (
+        <div className="propina">
+          <R a={`Propina sugerida ${propinaPct}%`} b={pesos(sugerida)} />
+          <R a="Total con propina" b={pesos(aPagar + sugerida)} />
+          <div className="c peq">La propina es voluntaria. Puede aceptarla, rechazarla o cambiar el valor.</div>
+        </div>
+      )}
+      {cerrada && cuenta.pagos.some((p) => p.metodo === 'efectivo' && p.cambio > 0) && cuenta.pagos.filter((p) => p.metodo === 'efectivo' && p.cambio > 0).map((p) => (
+        <R key={p.id} a="Recibido / cambio" b={`${pesos(p.recibido)} / ${pesos(p.cambio)}`} />
       ))}
-      {!cerrada && cuenta.pagado > 0 && <R className="g" a="SALDO" b={pesos(cuenta.saldo)} />}
       {imp.length > 0 && (
-        <>
-          <hr />
+        <div className="impuestos">
           <div>Impuestos incluidos:</div>
           {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
-        </>
+        </div>
       )}
-      {cuenta.fe_numero ? (
-        <>
-          <hr />
-          <R className="g" a="Factura electrónica" b={cuenta.fe_numero} />
-          {cuenta.fe_cufe && <div className="cufe">CUFE: {cuenta.fe_cufe}</div>}
-        </>
-      ) : cuenta.ref_factura && <R a="Factura" b={cuenta.ref_factura} />}
+      {cuenta.fe_cufe && <div className="cufe">CUFE: {cuenta.fe_cufe}</div>}
+      {!cuenta.fe_numero && cuenta.ref_factura && <D k="Factura Siigo" v={cuenta.ref_factura} />}
       {cerrada && !cuenta.fe_numero && ['pendiente', 'enviando', 'error', 'rechazada'].includes(cuenta.fe_estado) && (
-        <div className="c">Factura electrónica en trámite.</div>
+        <div className="c peq">Factura electrónica en trámite.</div>
       )}
-      <hr />
-      <div className="c">
+      <div className="c pie">
         {!cerrada ? 'Pre-cuenta: no es documento de pago.'
-          : cuenta.fe_numero ? 'Soporte de la factura electrónica. La factura oficial llega al correo del cliente o se consulta en Siigo.'
+          : cuenta.fe_numero ? 'Representación impresa de la factura electrónica. La factura llega al correo del cliente.'
             : 'Documento interno. No es factura electrónica.'}
       </div>
       {negocio?.pie && <div className="c">{negocio.pie}</div>}
@@ -121,6 +140,7 @@ export function TicketCierre({ r, negocio, papel }) {
   return (
     <div className={`tk ${papel === '58' ? 'p58' : ''}`}>
       <Cabecera negocio={negocio} />
+      <hr />
       <div className="c t">{r.cerrado_en ? 'CIERRE DE CAJA' : 'CORTE PARCIAL'} N° {r.numero}</div>
       <R a="Abrió" b={`${r.abierto_por} ${fechaLarga(r.abierto_en)}`} />
       {r.cerrado_en && <R a="Cerró" b={`${r.cerrado_por} ${fechaLarga(r.cerrado_en)}`} />}

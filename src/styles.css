@@ -335,3 +335,22 @@ tr.inactivo td { opacity: .5; }
 .cancel-items { margin: 0; padding-left: 18px; }
 .cancel-motivo { font-style: italic; }
 .tk .nota { padding-left: 2ch; font-size: .95em; }
+
+/* ---------- Ticket con formato de factura ---------- */
+.tk { font-family: 'Times New Roman', Times, 'Liberation Serif', serif; font-size: 12.5px; }
+.tk .cab { margin-bottom: 8px; }
+.tk .cab .t { font-size: 1.1em; }
+.tk .datos { margin: 6px 0 8px; display: grid; gap: 1px; }
+.tk .d b { font-weight: 700; }
+.tk .tabla-tk { margin: 4px 0 6px; }
+.tk .fila-tk { display: grid; grid-template-columns: 3.2ch 1fr auto auto; column-gap: 1.2ch; align-items: start; padding: 1px 0; }
+.tk .fila-tk.enc { font-weight: 700; }
+.tk .fila-tk .n { text-align: right; white-space: nowrap; }
+.tk .fila-tk .pn { text-transform: uppercase; overflow-wrap: anywhere; }
+.tk.p58 .fila-tk { grid-template-columns: 3ch 1fr auto; }
+.tk.p58 .fila-tk .precio { display: none; }
+.tk .ajustes { margin-top: 2px; }
+.tk .valor-et { font-weight: 700; margin-top: 8px; }
+.tk .valor { font-weight: 800; font-size: 1.9em; margin: 2px 0 6px; }
+.tk .impuestos { font-size: .9em; margin-top: 4px; }
+.tk .pie { margin-top: 8px; font-size: .9em; }

@@ -138,7 +138,7 @@ function useGuardarConfig() {
 
 function Negocio({ inicial }) {
   const guardar = useGuardarConfig();
-  const [f, setF] = useState({ nombre: '', nit: '', direccion: '', telefono: '', pie: '', ...inicial });
+  const [f, setF] = useState({ nombre: '', nit: '', direccion: '', telefono: '', web: '', pie: '', ...inicial });
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
   return (
     <section className="tarjeta" style={{ display: 'grid', gap: 12 }}>
@@ -148,7 +148,10 @@ function Negocio({ inicial }) {
         <Campo etiqueta="NIT"><input value={f.nit} onChange={set('nit')} /></Campo>
         <Campo etiqueta="Teléfono"><input value={f.telefono} onChange={set('telefono')} /></Campo>
       </div>
-      <Campo etiqueta="Dirección"><input value={f.direccion} onChange={set('direccion')} /></Campo>
+      <div className="rejilla2">
+        <Campo etiqueta="Dirección"><input value={f.direccion} onChange={set('direccion')} /></Campo>
+        <Campo etiqueta="Página web"><input value={f.web} onChange={set('web')} placeholder="bahiapadel.com" /></Campo>
+      </div>
       <Campo etiqueta="Pie del ticket"><input value={f.pie} onChange={set('pie')} /></Campo>
       <div className="fila fin"><button className="btn primario" onClick={() => guardar('negocio', f).catch(() => {})}>Guardar</button></div>
     </section>

@@ -267,7 +267,8 @@ function Pos({ backend, onSalir }) {
       {createPortal(
         doc ? (doc.tipo === 'cierre'
           ? <TicketCierre r={doc.datos} negocio={ctx.config.negocio} papel={papel} />
-          : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)} />)
+          : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)}
+              consumidorFinal={ctx.config.facturacion?.consumidor_final || '222222222222'} />)
           : null,
         document.getElementById('print-root'),
       )}

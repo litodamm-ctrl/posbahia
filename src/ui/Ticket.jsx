@@ -1,4 +1,4 @@
-import { pesos, fechaLarga, metodoNombre, num, hora } from '../lib/format.js';
+import { pesos, fechaLarga, metodoNombre, num } from '../lib/format.js';
 import { impuestosIncluidos } from '../lib/totales.js';
 
 const R = ({ a, b, className }) => {
@@ -18,93 +18,83 @@ function Cabecera({ negocio }) {
   );
 }
 
+/** Junta líneas iguales (mismo producto y precio) para que la factura salga limpia. */
+function consolidar(items) {
+  const out = [];
+  const por = new Map();
+  for (const i of items) {
+    if (i.importe_manual != null) { out.push({ ...i }); continue; }
+    const k = `${i.nombre}|${i.precio}`;
+    const ya = por.get(k);
+    if (ya) { ya.cantidad = Number(ya.cantidad) + Number(i.cantidad); ya.importe += i.importe; }
+    else { const n = { ...i, cantidad: Number(i.cantidad) }; por.set(k, n); out.push(n); }
+  }
+  return out;
+}
+
 function Lineas({ items }) {
-  return items.map((i) => (
+  return consolidar(items).map((i) => (
     <div className="it" key={i.id}>
-      <div>{num(i.cantidad)} x {i.nombre}</div>
-      <R a={`  @ ${pesos(i.precio)}`} b={pesos(i.importe)} />
+      {i.importe_manual != null ? (
+        <>
+          <div>{i.nombre}</div>
+          <R a={`  ${i.nota?.startsWith('Compartido') || i.nota?.includes('Dividido') ? 'parte compartida' : 'valor convenido'}`} b={pesos(i.importe)} />
+        </>
+      ) : (
+        <>
+          <div>{num(i.cantidad)} x {i.nombre}</div>
+          <R a={`  @ ${pesos(i.precio)}`} b={pesos(i.importe)} />
+        </>
+      )}
     </div>
   ));
 }
 
-/**
- * tipo: 'precuenta' (una pre-cuenta guardada, precuentaId), 'estado' (estado de cuenta con todas
- * las pre-cuentas) o 'comprobante' (cuenta cerrada).
- */
-export function TicketCuenta({ cuenta, negocio, tipo, precuentaId, papel, propinaPct }) {
+/** tipo: 'precuenta' (la cuenta abierta del cliente) o 'comprobante' (cuenta cerrada). */
+export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct }) {
   const cerrada = tipo === 'comprobante';
-  const pre = tipo === 'precuenta' ? cuenta.precuentas.find((p) => p.id === precuentaId) : null;
   const imp = impuestosIncluidos(cuenta.items, cuenta.descuento);
   const sugerida = Math.round((cuenta.subtotal - cuenta.descuento) * (propinaPct || 0) / 100);
-  const titulo = cerrada ? `COMPROBANTE N° ${String(cuenta.numero ?? '').padStart(6, '0')}`
-    : pre ? `PRE-CUENTA N° ${pre.numero}` : 'ESTADO DE CUENTA';
   const cliente = cerrada ? (cuenta.cliente_nombre || cuenta.nombre) : cuenta.nombre;
-  const grupos = [
-    ...cuenta.precuentas.map((p) => ({ titulo: `Pre-cuenta ${p.numero} · ${hora(p.creado_en)}`, subtotal: p.subtotal, items: cuenta.items.filter((i) => i.precuenta_id === p.id) })),
-    { titulo: 'Sin pre-cuenta', items: cuenta.items.filter((i) => !i.precuenta_id) },
-  ].filter((g) => g.items.length);
   const mostrarPropina = !cerrada && cuenta.propina === 0 && sugerida > 0;
   return (
     <div className={`tk ${papel === '58' ? 'p58' : ''}`}>
       <Cabecera negocio={negocio} />
-      <div className="c t">{titulo}</div>
-      <div className="c">{fechaLarga(cerrada ? cuenta.cerrada_en : pre ? pre.creado_en : undefined)}</div>
+      <div className="c t">{cerrada ? `COMPROBANTE N° ${String(cuenta.numero ?? '').padStart(6, '0')}` : 'PRE-CUENTA'}</div>
+      <div className="c">{fechaLarga(cerrada ? cuenta.cerrada_en : undefined)}</div>
       <R a="Cliente" b={cliente} />
       {cuenta.cliente_doc && <R a="CC/NIT" b={cuenta.cliente_doc} />}
-      <R a="Atendió" b={(cerrada ? cuenta.cerrada_por : pre ? pre.creado_por : cuenta.abierta_por) || ''} />
+      <R a="Atendió" b={(cerrada ? cuenta.cerrada_por : cuenta.abierta_por) || ''} />
       <hr />
-      {pre ? (
+      <Lineas items={cuenta.items} />
+      <hr />
+      <R a="Subtotal" b={pesos(cuenta.subtotal)} />
+      {cuenta.descuento > 0 && <R a={`Descuento${cuenta.descuento_motivo ? ` (${cuenta.descuento_motivo})` : ''}`} b={`-${pesos(cuenta.descuento)}`} />}
+      {cuenta.propina > 0 && <R a="Propina voluntaria" b={pesos(cuenta.propina)} />}
+      <R className="g" a="TOTAL" b={pesos(cuenta.total)} />
+      {mostrarPropina && (
         <>
-          <Lineas items={cuenta.items.filter((i) => i.precuenta_id === pre.id)} />
-          <hr />
-          <R className="g" a={`Pre-cuenta ${pre.numero}`} b={pesos(pre.subtotal)} />
-          <hr />
-          <div>Acumulado de la cuenta</div>
-          <R a={`  ${cuenta.precuentas.length} pre-cuenta${cuenta.precuentas.length === 1 ? '' : 's'}`} b={pesos(cuenta.subtotal)} />
-          {cuenta.descuento > 0 && <R a="  Descuento" b={`-${pesos(cuenta.descuento)}`} />}
-          {cuenta.pagado > 0 && <R a="  Abonado" b={`-${pesos(cuenta.pagado)}`} />}
-          <R className="g" a="SALDO" b={pesos(cuenta.saldo)} />
-        </>
-      ) : (
-        <>
-          {grupos.length > 1 || (grupos[0] && grupos[0].titulo !== 'Sin pre-cuenta')
-            ? grupos.map((g) => (
-              <div key={g.titulo}>
-                <div className="t" style={{ fontSize: '1em' }}>{g.titulo}</div>
-                <Lineas items={g.items} />
-              </div>
-            ))
-            : <Lineas items={cuenta.items} />}
-          <hr />
-          <R a="Subtotal" b={pesos(cuenta.subtotal)} />
-          {cuenta.descuento > 0 && <R a={`Descuento${cuenta.descuento_motivo ? ` (${cuenta.descuento_motivo})` : ''}`} b={`-${pesos(cuenta.descuento)}`} />}
-          {cuenta.propina > 0 && <R a="Propina voluntaria" b={pesos(cuenta.propina)} />}
-          <R className="g" a="TOTAL" b={pesos(cuenta.total)} />
-          {mostrarPropina && (
-            <>
-              <R a={`Propina sugerida ${propinaPct}%`} b={pesos(sugerida)} />
-              <R a="Total con propina" b={pesos(cuenta.total + sugerida)} />
-              <div className="c peq">La propina es voluntaria. Puede aceptarla, rechazarla o cambiar el valor.</div>
-            </>
-          )}
-          {cuenta.pagos.length > 0 && <hr />}
-          {cuenta.pagos.map((p) => (
-            <div key={p.id}>
-              <R a={metodoNombre[p.metodo] + (p.referencia ? ` ${p.referencia}` : '')} b={pesos(p.monto)} />
-              {p.metodo === 'efectivo' && p.cambio > 0 && <R a="  Recibido / cambio" b={`${pesos(p.recibido)} / ${pesos(p.cambio)}`} />}
-            </div>
-          ))}
-          {!cerrada && cuenta.pagado > 0 && <R className="g" a="SALDO" b={pesos(cuenta.saldo)} />}
-          {imp.length > 0 && (
-            <>
-              <hr />
-              <div>Impuestos incluidos:</div>
-              {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
-            </>
-          )}
-          {cuenta.ref_factura && <R a="Factura" b={cuenta.ref_factura} />}
+          <R a={`Propina sugerida ${propinaPct}%`} b={pesos(sugerida)} />
+          <R a="Total con propina" b={pesos(cuenta.total + sugerida)} />
+          <div className="c peq">La propina es voluntaria. Puede aceptarla, rechazarla o cambiar el valor.</div>
         </>
       )}
+      {cuenta.pagos.length > 0 && <hr />}
+      {cuenta.pagos.map((p) => (
+        <div key={p.id}>
+          <R a={(cerrada ? '' : 'Abono ') + metodoNombre[p.metodo] + (p.referencia ? ` ${p.referencia}` : '')} b={pesos(p.monto)} />
+          {p.metodo === 'efectivo' && p.cambio > 0 && <R a="  Recibido / cambio" b={`${pesos(p.recibido)} / ${pesos(p.cambio)}`} />}
+        </div>
+      ))}
+      {!cerrada && cuenta.pagado > 0 && <R className="g" a="SALDO" b={pesos(cuenta.saldo)} />}
+      {imp.length > 0 && (
+        <>
+          <hr />
+          <div>Impuestos incluidos:</div>
+          {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
+        </>
+      )}
+      {cuenta.ref_factura && <R a="Factura" b={cuenta.ref_factura} />}
       <hr />
       <div className="c">{cerrada ? 'Documento interno. No es factura electrónica.' : 'Pre-cuenta: no es documento de pago.'}</div>
       {negocio?.pie && <div className="c">{negocio.pie}</div>}

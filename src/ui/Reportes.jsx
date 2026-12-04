@@ -143,6 +143,7 @@ export default function Reportes() {
               <h3 style={{ marginBottom: 8 }}>Control</h3>
               <table className="apilar"><tbody>
                 <tr><td>Productos quitados de cuentas</td><td className="n">{r.items_anulados.n} · {pesos(r.items_anulados.total)}</td></tr>
+                <tr><td>Valores bajados a mano</td><td className="n">{r.valores_bajados?.n ?? 0} · {pesos(r.valores_bajados?.total ?? 0)}</td></tr>
                 <tr><td>Cuentas anuladas</td><td className="n">{r.cuentas_anuladas}</td></tr>
                 <tr><td>Descuentos dados</td><td className="n">{pesos(r.descuentos)}</td></tr>
               </tbody></table>

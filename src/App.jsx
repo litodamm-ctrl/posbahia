@@ -99,7 +99,7 @@ function Ingreso({ backend, onIngreso }) {
   );
 }
 
-function CambiarClave({ backend, onListo }) {
+function CambiarClave({ backend, onListo, onCancelar }) {
   const [a, setA] = useState('');
   const [b, setB] = useState('');
   const [error, setError] = useState('');
@@ -111,13 +111,14 @@ function CambiarClave({ backend, onListo }) {
   };
   return (
     <div className="ingreso">
-      <div className="arte"><ArteCancha /><h1>Crea tu clave</h1><p>Es tu primer ingreso. Cambia la clave temporal por una tuya.</p></div>
+      <div className="arte"><ArteCancha /><h1>{onCancelar ? 'Cambiar mi clave' : 'Crea tu clave'}</h1><p>{onCancelar ? 'Escribe tu nueva clave dos veces.' : 'Es tu primer ingreso. Cambia la clave temporal por una tuya.'}</p></div>
       <div className="form">
         <form onSubmit={enviar}>
           <Campo etiqueta="Nueva clave"><input type="password" value={a} onChange={(e) => setA(e.target.value)} autoComplete="new-password" /></Campo>
           <Campo etiqueta="Repítela"><input type="password" value={b} onChange={(e) => setB(e.target.value)} autoComplete="new-password" /></Campo>
           {error && <div className="alerta-txt" role="alert">{error}</div>}
           <button className="btn primario bloque">Guardar clave</button>
+          {onCancelar && <button type="button" className="btn bloque" onClick={onCancelar}>Cancelar</button>}
         </form>
       </div>
     </div>
@@ -131,6 +132,7 @@ function Pos({ backend, onSalir }) {
   const [toast, setToast] = useState(null);
   const [doc, setDoc] = useState(null);
   const [errorCarga, setErrorCarga] = useState(null);
+  const [cambiandoClave, setCambiandoClave] = useState(false);
   // Pestaña de cliente abierta (se recuerda en este equipo).
   const [cuentaSel, setCuentaSelEstado] = useState(() => { try { return localStorage.getItem('bahia-pos-cuenta'); } catch { return null; } });
   const setCuentaSel = useCallback((id) => {
@@ -218,6 +220,7 @@ function Pos({ backend, onSalir }) {
   }
   if (!estado || !catalogo) return <Cargando texto="Cargando cuentas y productos…" />;
   if (estado.yo?.debe_cambiar && backend.modo !== 'demo') return <CambiarClave backend={backend} onListo={refrescar} />;
+  if (cambiandoClave) return <CambiarClave backend={backend} onListo={() => { setCambiandoClave(false); avisar('Clave actualizada'); }} onCancelar={() => setCambiandoClave(false)} />;
 
   const visibles = VISTAS.filter((v) => !v.admin || ctx.esAdmin);
   const actual = visibles.some((v) => v.id === vista) ? vista : 'venta';
@@ -238,7 +241,7 @@ function Pos({ backend, onSalir }) {
               <i />{estado.turno ? `Caja ${estado.turno.numero} abierta` : 'Caja cerrada'}
             </button>
             <div className="usuario">
-              <span>{estado.yo.nombre}{ctx.esAdmin ? ' · admin' : ''}</span>
+              <button className="btn chico" title="Cambiar mi clave" disabled={backend.modo === 'demo'} onClick={() => setCambiandoClave(true)}>{estado.yo.nombre}{ctx.esAdmin ? ' · admin' : ''}</button>
               <button className="btn chico" onClick={onSalir}>Salir</button>
             </div>
           </header>
@@ -260,7 +263,7 @@ function Pos({ backend, onSalir }) {
       {createPortal(
         doc ? (doc.tipo === 'cierre'
           ? <TicketCierre r={doc.datos} negocio={ctx.config.negocio} papel={papel} />
-          : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} precuentaId={doc.precuenta} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)} />)
+          : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)} />)
           : null,
         document.getElementById('print-root'),
       )}

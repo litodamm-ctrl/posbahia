@@ -118,20 +118,35 @@ function Generales() {
 function Usuarios() {
   const { llamar, estado, avisar, backend } = usePos();
   const [lista, setLista] = useState([]);
-  useEffect(() => { llamar('bpos_usuarios_lista').then(setLista).catch(() => {}); }, [llamar]);
+  const [nuevo, setNuevo] = useState({ usuario: '', nombre: '', rol: 'cajero' });
+  const [clave, setClave] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const recargar = () => llamar('bpos_usuarios_lista').then(setLista).catch(() => {});
+  useEffect(() => { recargar(); }, [llamar]); // eslint-disable-line react-hooks/exhaustive-deps
   const guardar = async (u, cambios) => {
-    const nuevo = { ...u, ...cambios };
-    setLista(await llamar('bpos_guardar_usuario', { p_user: u.user_id, p_nombre: nuevo.nombre, p_rol: nuevo.rol, p_activo: nuevo.activo }));
+    const n = { ...u, ...cambios };
+    setLista(await llamar('bpos_guardar_usuario', { p_user: u.user_id, p_nombre: n.nombre, p_rol: n.rol, p_activo: n.activo }));
     avisar('Usuario actualizado');
   };
+  const gestionar = async (datos, titulo) => {
+    setOcupado(true);
+    try {
+      const r = await backend.gestionUsuarios(datos);
+      setClave({ titulo, usuario: datos.usuario, clave: r.clave_temporal });
+      await recargar();
+      if (datos.accion === 'crear') setNuevo({ usuario: '', nombre: '', rol: 'cajero' });
+    } catch (e) { avisar(e.message, 'error'); } finally { setOcupado(false); }
+  };
+  const copiar = async () => { try { await navigator.clipboard.writeText(clave.clave); avisar('Clave copiada'); } catch { /* sin portapapeles */ } };
+  const usuarioOk = /^[a-z0-9._-]{2,40}$/.test(nuevo.usuario.trim().toLowerCase());
   return (
     <section className="tarjeta" style={{ display: 'grid', gap: 12 }}>
       <h3>Usuarios del POS</h3>
       <table className="apilar">
-        <thead><tr><th>Usuario</th><th>Rol</th><th>Acceso</th></tr></thead>
+        <thead><tr><th>Usuario</th><th>Rol</th><th>Acceso</th><th /></tr></thead>
         <tbody>{lista.map((u) => (
           <tr key={u.user_id} className={u.activo ? '' : 'inactivo'}>
-            <td data-l="Usuario"><b>{u.usuario}</b> <span className="suave peq">{u.nombre}</span></td>
+            <td data-l="Usuario"><b>{u.usuario}</b> <span className="suave peq">{u.nombre}</span>{u.debe_cambiar && <span className="etiqueta ambar" style={{ marginLeft: 6 }}>clave temporal</span>}</td>
             <td data-l="Rol">
               <select value={u.rol} disabled={u.user_id === estado.yo.user_id} onChange={(e) => guardar(u, { rol: e.target.value }).catch(() => {})} style={{ width: 'auto' }}>
                 <option value="cajero">Cajero</option><option value="admin">Administrador</option>
@@ -140,12 +155,35 @@ function Usuarios() {
             <td data-l="Acceso">
               <label className="check"><input type="checkbox" checked={u.activo} disabled={u.user_id === estado.yo.user_id} onChange={(e) => guardar(u, { activo: e.target.checked }).catch(() => {})} /> Activo</label>
             </td>
+            <td data-l="">{u.user_id !== estado.yo.user_id && (
+              <button className="btn chico" disabled={ocupado} onClick={() => gestionar({ accion: 'clave', usuario: u.usuario, user_id: u.user_id }, `Clave temporal de ${u.usuario}`)}>Restablecer clave</button>
+            )}</td>
           </tr>
         ))}</tbody>
       </table>
-      <p className="peq suave" style={{ margin: 0 }}>
-        {backend.modo === 'demo' ? 'En la demo hay dos usuarios fijos.' : <>Para crear un usuario nuevo o restablecer una clave, usa el SQL Editor de Supabase: <code>select bpos_admin.crear_usuario('nombre', null, 'cajero', 'Nombre');</code></>}
-      </p>
+      <div className="tarjeta" style={{ background: 'var(--arena)', boxShadow: 'none', display: 'grid', gap: 10 }}>
+        <b>Crear usuario</b>
+        <div className="rejilla3">
+          <Campo etiqueta="Usuario (para ingresar)"><input value={nuevo.usuario} onChange={(e) => setNuevo({ ...nuevo, usuario: e.target.value.toLowerCase() })} placeholder="ej. mesero1" autoCapitalize="none" maxLength={40} /></Campo>
+          <Campo etiqueta="Nombre"><input value={nuevo.nombre} onChange={(e) => setNuevo({ ...nuevo, nombre: e.target.value })} placeholder="ej. Carlos" maxLength={60} /></Campo>
+          <Campo etiqueta="Rol">
+            <select value={nuevo.rol} onChange={(e) => setNuevo({ ...nuevo, rol: e.target.value })}><option value="cajero">Cajero</option><option value="admin">Administrador</option></select>
+          </Campo>
+        </div>
+        <div className="fila entre">
+          <span className="peq suave">Se genera una clave temporal; la persona la cambia en su primer ingreso.</span>
+          <button className="btn primario" disabled={!usuarioOk || ocupado} onClick={() => gestionar({ accion: 'crear', ...nuevo, usuario: nuevo.usuario.trim() }, `Usuario ${nuevo.usuario.trim()} creado`)}>Crear usuario</button>
+        </div>
+        {backend.modo === 'demo' && <span className="peq suave">En la demo hay dos usuarios fijos (david y caja).</span>}
+      </div>
+      {clave && (
+        <div className="tarjeta" style={{ background: '#eef6d6', boxShadow: 'none', borderColor: '#d4e59a', display: 'grid', gap: 8 }}>
+          <b>{clave.titulo}</b>
+          <div className="fila entre"><span>Usuario <b>{clave.usuario}</b> · clave temporal</span><code style={{ fontSize: 20, fontWeight: 800 }}>{clave.clave}</code></div>
+          <div className="fila fin"><button className="btn chico" onClick={copiar}>Copiar clave</button><button className="btn chico fantasma" onClick={() => setClave(null)}>Listo</button></div>
+          <span className="peq suave">Entrégasela a la persona; no se vuelve a mostrar.</span>
+        </div>
+      )}
     </section>
   );
 }

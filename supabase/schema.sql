@@ -48,8 +48,8 @@ create table if not exists public.bpos_productos (
   impuesto text not null default 'INC' check (impuesto in ('INC', 'IVA', 'EXENTO')),
   impuesto_pct numeric(5,2) not null default 8 check (impuesto_pct >= 0 and impuesto_pct < 100),
   controla_stock boolean not null default false,
-  stock numeric(12,2) not null default 0,
-  stock_minimo numeric(12,2) not null default 0,
+  stock numeric(14,4) not null default 0,
+  stock_minimo numeric(14,4) not null default 0,
   precio_libre boolean not null default false,
   es_cancha boolean not null default false,
   activo boolean not null default true,
@@ -116,7 +116,7 @@ create table if not exists public.bpos_items (
   producto_id uuid references public.bpos_productos(id),
   nombre text not null,
   precio bigint not null check (precio >= 0),
-  cantidad numeric(10,2) not null check (cantidad > 0),
+  cantidad numeric(14,4) not null check (cantidad > 0),
   impuesto text not null default 'INC',
   impuesto_pct numeric(5,2) not null default 0,
   nota text,
@@ -129,17 +129,6 @@ create table if not exists public.bpos_items (
 );
 create index if not exists bpos_items_cuenta on public.bpos_items (cuenta_id);
 
--- Pre-cuentas guardadas dentro de la cuenta de un cliente (rondas de consumo).
-create table if not exists public.bpos_precuentas (
-  id uuid primary key default gen_random_uuid(),
-  cuenta_id uuid not null references public.bpos_cuentas(id) on delete cascade,
-  numero int not null,
-  nota text,
-  creado_por uuid references public.bpos_usuarios(user_id),
-  creado_en timestamptz not null default now(),
-  unique (cuenta_id, numero)
-);
-alter table public.bpos_items add column if not exists precuenta_id uuid references public.bpos_precuentas(id) on delete set null;
 alter table public.bpos_turnos add column if not exists conteo jsonb;
 -- Una sola cuenta abierta por nombre de cliente.
 create unique index if not exists bpos_cliente_abierto on public.bpos_cuentas (lower(btrim(nombre))) where estado = 'abierta';
@@ -176,8 +165,8 @@ create table if not exists public.bpos_mov_stock (
   id uuid primary key default gen_random_uuid(),
   producto_id uuid not null references public.bpos_productos(id),
   tipo text not null check (tipo in ('inicial', 'venta', 'entrada', 'ajuste', 'anulacion')),
-  cantidad numeric(12,2) not null,
-  stock_resultante numeric(12,2),
+  cantidad numeric(14,4) not null,
+  stock_resultante numeric(14,4),
   costo_unit bigint,
   cuenta_id uuid references public.bpos_cuentas(id),
   motivo text,
@@ -195,6 +184,17 @@ create table if not exists public.bpos_auditoria (
   detalle jsonb
 );
 
+-- v3: una sola pre-cuenta por cliente. Se eliminan las pre-cuentas numeradas de la v2 (los productos se conservan).
+drop function if exists public.bpos_guardar_precuenta(uuid, text);
+alter table public.bpos_items drop column if exists precuenta_id;
+drop table if exists public.bpos_precuentas;
+-- Valor fijado a mano para una línea (valor modificado o parte de un valor dividido entre clientes).
+alter table public.bpos_items add column if not exists importe_manual bigint check (importe_manual >= 0);
+-- Cantidades con 4 decimales para que un valor repartido entre clientes sume exacto en inventario.
+alter table public.bpos_items alter column cantidad type numeric(14,4);
+alter table public.bpos_productos alter column stock type numeric(14,4), alter column stock_minimo type numeric(14,4);
+alter table public.bpos_mov_stock alter column cantidad type numeric(14,4), alter column stock_resultante type numeric(14,4);
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -204,7 +204,7 @@ declare t text;
 begin
   foreach t in array array['bpos_usuarios','bpos_config','bpos_categorias','bpos_productos','bpos_mesas',
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
-                           'bpos_mov_stock','bpos_auditoria','bpos_precuentas'] loop
+                           'bpos_mov_stock','bpos_auditoria'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -255,7 +255,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
          p.pagado,
          s.subtotal - least(c.descuento, s.subtotal) + c.propina - p.pagado
     from public.bpos_cuentas c
-    cross join lateral (select coalesce(sum(round(i.precio * i.cantidad)), 0)::bigint as subtotal
+    cross join lateral (select coalesce(sum(coalesce(i.importe_manual, round(i.precio * i.cantidad))), 0)::bigint as subtotal
                           from public.bpos_items i where i.cuenta_id = c.id and not i.anulado) s
     cross join lateral (select coalesce(sum(x.monto), 0)::bigint as pagado
                           from public.bpos_pagos x where x.cuenta_id = c.id and not x.anulado) p
@@ -273,19 +273,12 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'cerrada_en', c.cerrada_en, 'cerrada_por', uc.nombre,
     'anulada_en', c.anulada_en, 'anulacion_motivo', c.anulacion_motivo,
     'items', coalesce((select jsonb_agg(jsonb_build_object(
-                'id', i.id, 'producto_id', i.producto_id, 'precuenta_id', i.precuenta_id, 'nombre', i.nombre, 'precio', i.precio,
-                'cantidad', i.cantidad, 'importe', round(i.precio * i.cantidad)::bigint,
+                'id', i.id, 'producto_id', i.producto_id, 'nombre', i.nombre, 'precio', i.precio,
+                'cantidad', i.cantidad, 'importe', coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint,
+                'importe_lista', round(i.precio * i.cantidad)::bigint, 'importe_manual', i.importe_manual,
                 'impuesto', i.impuesto, 'impuesto_pct', i.impuesto_pct, 'nota', i.nota, 'creado_en', i.creado_en)
                 order by i.creado_en, i.id)
               from public.bpos_items i where i.cuenta_id = c.id and not i.anulado), '[]'::jsonb),
-    'precuentas', coalesce((select jsonb_agg(jsonb_build_object(
-                'id', pc.id, 'numero', pc.numero, 'nota', pc.nota, 'creado_en', pc.creado_en, 'creado_por', up.nombre,
-                'subtotal', (select coalesce(sum(round(i.precio * i.cantidad)), 0)::bigint from public.bpos_items i
-                              where i.precuenta_id = pc.id and not i.anulado))
-                order by pc.numero)
-              from public.bpos_precuentas pc left join public.bpos_usuarios up on up.user_id = pc.creado_por
-             where pc.cuenta_id = c.id
-               and exists (select 1 from public.bpos_items i where i.precuenta_id = pc.id and not i.anulado)), '[]'::jsonb),
     'pagos', coalesce((select jsonb_agg(jsonb_build_object(
                 'id', x.id, 'metodo', x.metodo, 'monto', x.monto, 'recibido', x.recibido, 'cambio', x.cambio,
                 'referencia', x.referencia, 'creado_en', x.creado_en, 'turno_id', x.turno_id)
@@ -499,7 +492,7 @@ begin
   -- Mismo producto, mismo precio y sin nota: suma a la línea existente.
   if not p.precio_libre and v_nota is null then
     select id into v_item from public.bpos_items
-     where cuenta_id = c.id and producto_id = p.id and not anulado and nota is null and precio = v_precio and precuenta_id is null
+     where cuenta_id = c.id and producto_id = p.id and not anulado and nota is null and precio = v_precio and importe_manual is null
      order by creado_en limit 1;
   end if;
   if v_item is not null then
@@ -521,8 +514,8 @@ begin
   select * into i from public.bpos_items where id = p_item and not anulado;
   if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
   c := public.bpos__cuenta_abierta(i.cuenta_id);
-  if i.precuenta_id is not null then
-    raise exception 'Ese producto ya está en una pre-cuenta guardada. Para corregirlo, quítalo con el motivo.';
+  if i.importe_manual is not null then
+    raise exception 'Esta línea tiene un valor modificado o compartido: para cambiar la cantidad, quítala y agrégala de nuevo.';
   end if;
   if p_cantidad is null or p_cantidad <= 0 or p_cantidad > 1000 then raise exception 'Cantidad inválida.'; end if;
   if p_cantidad < i.cantidad then
@@ -557,24 +550,108 @@ begin
   return public.bpos__cuenta_json(c.id);
 end $$;
 
--- Guarda los productos nuevos de la cuenta como una pre-cuenta numerada.
-create or replace function public.bpos_guardar_precuenta(p_cuenta uuid, p_nota text default null)
+-- Cambia el valor total de una línea de la pre-cuenta. Bajarlo exige motivo y queda en auditoría.
+create or replace function public.bpos_valor_item(p_item uuid, p_importe bigint, p_motivo text default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
-  c public.bpos_cuentas := public.bpos__cuenta_abierta(p_cuenta);
-  v_num int;
-  v_id uuid;
+  i public.bpos_items;
+  c public.bpos_cuentas;
+  v_antes bigint;
+  v_lista bigint;
 begin
-  if not exists (select 1 from public.bpos_items where cuenta_id = c.id and not anulado and precuenta_id is null) then
-    raise exception 'No hay productos nuevos para guardar en una pre-cuenta.';
+  select * into i from public.bpos_items where id = p_item and not anulado;
+  if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
+  c := public.bpos__cuenta_abierta(i.cuenta_id);
+  if p_importe is null or p_importe < 0 or p_importe > 100000000 then raise exception 'Valor inválido.'; end if;
+  v_lista := round(i.precio * i.cantidad);
+  v_antes := coalesce(i.importe_manual, v_lista);
+  if p_importe < v_antes and nullif(btrim(coalesce(p_motivo, '')), '') is null then
+    raise exception 'Escribe el motivo para bajar el valor.';
   end if;
-  select coalesce(max(numero), 0) + 1 into v_num from public.bpos_precuentas where cuenta_id = c.id;
-  insert into public.bpos_precuentas (cuenta_id, numero, nota, creado_por)
-  values (c.id, v_num, nullif(btrim(coalesce(p_nota, '')), ''), v_uid) returning id into v_id;
-  update public.bpos_items set precuenta_id = v_id where cuenta_id = c.id and not anulado and precuenta_id is null;
-  perform public.bpos__aud(v_uid, 'guardar_precuenta', c.id, jsonb_build_object('numero', v_num));
-  return jsonb_build_object('cuenta', public.bpos__cuenta_json(c.id), 'precuenta_id', v_id, 'numero', v_num);
+  update public.bpos_items set importe_manual = case when p_importe = v_lista then null else p_importe end where id = i.id;
+  if (select saldo from public.bpos__totales(c.id)) < 0 then
+    raise exception 'Con ese valor lo pagado supera el total. Quita primero un pago.';
+  end if;
+  perform public.bpos__aud(v_uid, 'valor_item', c.id,
+    jsonb_build_object('item', i.nombre, 'antes', v_antes, 'despues', p_importe, 'motivo', p_motivo));
+  return public.bpos__cuenta_json(c.id);
+end $$;
+
+-- Reparte el valor de una línea entre la pre-cuenta de este cliente y las de otros.
+-- p_partes: [{"cuenta_id": "..."} o {"nombre": "Pedro"}, "monto": 52500}, ...] (sin incluir a este cliente,
+-- que se queda con el resto). Un nombre sin cuenta abierta crea la cuenta de ese cliente.
+create or replace function public.bpos_dividir_item(p_item uuid, p_partes jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  i public.bpos_items;
+  o public.bpos_cuentas;
+  d public.bpos_cuentas;
+  r jsonb;
+  v_total bigint;
+  v_suma bigint := 0;
+  v_monto bigint;
+  v_dest uuid;
+  v_nombre text;
+  v_q numeric;
+  v_q_resto numeric;
+  v_destinos uuid[] := '{}';
+  v_n int;
+begin
+  select * into i from public.bpos_items where id = p_item and not anulado for update;
+  if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
+  o := public.bpos__cuenta_abierta(i.cuenta_id);
+  if jsonb_typeof(p_partes) <> 'array' or jsonb_array_length(p_partes) = 0 then
+    raise exception 'Elige al menos otro cliente para dividir.';
+  end if;
+  if jsonb_array_length(p_partes) > 20 then raise exception 'Máximo 20 clientes por división.'; end if;
+  v_total := coalesce(i.importe_manual, round(i.precio * i.cantidad));
+  select coalesce(sum((x->>'monto')::bigint), 0) into v_suma from jsonb_array_elements(p_partes) x;
+  if exists (select 1 from jsonb_array_elements(p_partes) x where coalesce((x->>'monto')::bigint, 0) <= 0) then
+    raise exception 'Cada parte debe tener un valor mayor que 0.';
+  end if;
+  if v_suma >= v_total then
+    raise exception 'Las partes de los otros clientes deben sumar menos de % para que a % le quede su parte.', v_total, o.nombre;
+  end if;
+  v_n := jsonb_array_length(p_partes) + 1;
+  v_q_resto := i.cantidad;
+
+  for r in select * from jsonb_array_elements(p_partes) loop
+    v_monto := (r->>'monto')::bigint;
+    v_dest := nullif(r->>'cuenta_id', '')::uuid;
+    if v_dest is null then
+      v_nombre := left(regexp_replace(btrim(coalesce(r->>'nombre', '')), '\s+', ' ', 'g'), 80);
+      if v_nombre = '' then raise exception 'Falta el nombre de un cliente.'; end if;
+      select id into v_dest from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre);
+      if v_dest is null then
+        insert into public.bpos_cuentas (nombre, abierta_por) values (v_nombre, v_uid) returning id into v_dest;
+        perform public.bpos__aud(v_uid, 'abrir_cuenta', v_dest, jsonb_build_object('nombre', v_nombre, 'por_division', true));
+      end if;
+    end if;
+    if v_dest = o.id then raise exception 'Este cliente ya está incluido: se queda con el resto.'; end if;
+    if v_dest = any(v_destinos) then raise exception 'Un cliente está repetido en la división.'; end if;
+    d := public.bpos__cuenta_abierta(v_dest);
+    v_destinos := v_destinos || v_dest;
+    -- Cantidad proporcional (para inventario); el valor exacto va en importe_manual.
+    v_q := greatest(round(i.cantidad * v_monto / v_total, 4), 0.0001);
+    v_q_resto := v_q_resto - v_q;
+    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por, importe_manual)
+    values (d.id, i.producto_id, i.nombre, i.precio, v_q, i.impuesto, i.impuesto_pct,
+            'Compartido con ' || o.nombre, v_uid, v_monto);
+  end loop;
+  if v_q_resto <= 0 then v_q_resto := 0.0001; end if;
+  update public.bpos_items
+     set cantidad = v_q_resto, importe_manual = v_total - v_suma,
+         nota = coalesce(nota || ' · ', '') || 'Dividido entre ' || v_n
+   where id = i.id;
+  if (select saldo from public.bpos__totales(o.id)) < 0 then
+    raise exception 'Esta cuenta ya tiene pagos por más de lo que quedaría. Quita primero un pago.';
+  end if;
+  perform public.bpos__aud(v_uid, 'dividir_item', o.id,
+    jsonb_build_object('item', i.nombre, 'total', v_total, 'partes', p_partes));
+  return jsonb_build_object('origen', public.bpos__cuenta_json(o.id),
+    'destinos', (select jsonb_agg(public.bpos__cuenta_json(x)) from unnest(v_destinos) x));
 end $$;
 
 -- Mueve ítems (o parte de su cantidad) a otra cuenta abierta o a una nueva.
@@ -614,8 +691,11 @@ begin
     if not found then raise exception 'Un producto ya no está en la cuenta de origen.'; end if;
     v_q := coalesce((r->>'cantidad')::numeric, i.cantidad);
     if v_q <= 0 or v_q > i.cantidad then raise exception 'Cantidad inválida para %.', i.nombre; end if;
+    if i.importe_manual is not null and v_q <> i.cantidad then
+      raise exception '% tiene un valor modificado o compartido: se pasa completo.', i.nombre;
+    end if;
     if v_q = i.cantidad then
-      update public.bpos_items set cuenta_id = v_dest, precuenta_id = null where id = i.id;
+      update public.bpos_items set cuenta_id = v_dest where id = i.id;
     else
       update public.bpos_items set cantidad = cantidad - v_q where id = i.id;
       insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por, creado_en)
@@ -974,7 +1054,7 @@ begin
        and case when p_turno is not null then c.turno_id = p_turno
                 else public.bpos__jornada(c.cerrada_en) between p_desde and p_hasta end),
   it as (
-    select i.*, round(i.precio * i.cantidad)::bigint as importe, c.local_en,
+    select i.*, coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint as importe, c.local_en,
            coalesce(p.nombre, i.nombre) as producto, p.es_cancha,
            coalesce(cat.nombre, 'Sin categoría') as categoria, coalesce(cat.area, 'otros') as area
       from public.bpos_items i
@@ -1011,7 +1091,13 @@ begin
         (select dia, count(*) as cuentas, sum(subtotal - descuento) as ventas from cs group by dia) x), '[]'::jsonb),
     'por_hora', coalesce((select jsonb_agg(x order by x.hora) from
         (select extract(hour from local_en)::int as hora, sum(importe) as total from it group by 1) x), '[]'::jsonb),
-    'items_anulados', (select jsonb_build_object('n', count(*), 'total', coalesce(sum(round(precio * cantidad)), 0))
+    'valores_bajados', (select jsonb_build_object('n', count(*), 'total', coalesce(sum((a.detalle->>'antes')::bigint - (a.detalle->>'despues')::bigint), 0))
+                         from public.bpos_auditoria a
+                        where a.accion = 'valor_item' and (a.detalle->>'despues')::bigint < (a.detalle->>'antes')::bigint
+                          and case when p_turno is not null
+                                   then a.creado_en between t.abierto_en and coalesce(t.cerrado_en, now())
+                                   else public.bpos__jornada(a.creado_en) between p_desde and p_hasta end),
+    'items_anulados', (select jsonb_build_object('n', count(*), 'total', coalesce(sum(coalesce(importe_manual, round(precio * cantidad))), 0))
                          from public.bpos_items
                         where anulado and case when p_turno is not null
                                                then anulado_en between t.abierto_en and coalesce(t.cerrado_en, now())
@@ -1037,7 +1123,7 @@ begin
                    public.bpos__jornada(c.cerrada_en) as jornada,
                    c.numero as comprobante, coalesce(c.cliente_nombre, c.nombre) as cliente, c.cliente_doc, c.ref_factura, p.codigo,
                    i.nombre as producto, coalesce(cat.nombre, '') as categoria, coalesce(cat.area, 'otros') as area,
-                   i.cantidad, i.precio, round(i.precio * i.cantidad)::bigint as importe, i.impuesto, i.impuesto_pct
+                   i.cantidad, i.precio, coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint as importe, i.impuesto, i.impuesto_pct
               from public.bpos_items i
               join public.bpos_cuentas c on c.id = i.cuenta_id
               left join public.bpos_productos p on p.id = i.producto_id
@@ -1453,3 +1539,22 @@ begin
   return 'Clave temporal puesta para ' || lower(btrim(p_usuario));
 end $$;
 revoke all on function bpos_admin.restablecer_clave(text, text) from public, anon, authenticated, service_role;
+
+-- Registro de usuarios desde la app (función de Netlify con la clave secreta de Supabase).
+-- Solo la puede llamar service_role; nunca el navegador.
+create or replace function public.bpos__registrar_usuario(p_user uuid, p_usuario text, p_nombre text default null, p_rol text default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_usuario text := lower(btrim(coalesce(p_usuario, '')));
+begin
+  if v_usuario !~ '^[a-z0-9._-]{2,40}$' then raise exception 'Usuario inválido: usa letras minúsculas, números, punto o guion.'; end if;
+  if p_rol is not null and p_rol not in ('admin', 'cajero') then raise exception 'Rol no válido.'; end if;
+  insert into public.bpos_usuarios (user_id, usuario, nombre, rol, activo, debe_cambiar)
+  values (p_user, v_usuario, coalesce(nullif(btrim(coalesce(p_nombre, '')), ''), v_usuario), coalesce(p_rol, 'cajero'), true, true)
+  on conflict (user_id) do update
+    set nombre = coalesce(nullif(btrim(coalesce(p_nombre, '')), ''), public.bpos_usuarios.nombre),
+        rol = coalesce(p_rol, public.bpos_usuarios.rol), activo = true, debe_cambiar = true;
+  return (select jsonb_build_object('user_id', user_id, 'usuario', usuario, 'nombre', nombre, 'rol', rol)
+            from public.bpos_usuarios where user_id = p_user);
+end $$;
+revoke all on function public.bpos__registrar_usuario(uuid, text, text, text) from public, anon, authenticated;
+grant execute on function public.bpos__registrar_usuario(uuid, text, text, text) to service_role;

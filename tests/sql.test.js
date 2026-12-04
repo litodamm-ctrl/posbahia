@@ -198,7 +198,7 @@ test('caja: salidas, cierre con diferencia e historial', async () => {
 test('reportes e importación solo para administrador', async () => {
   const { rpc, comoUsuario } = await nuevaBase();
   await comoUsuario(CAJERO.id);
-  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const hoy = new Date(Date.now() - 6 * 3600000).toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
   await rechaza(rpc('bpos_reporte', { p_desde: hoy, p_hasta: hoy }), /administrador/);
   await rechaza(rpc('bpos_guardar_producto', { p: { nombre: 'X' } }), /administrador/);
 
@@ -250,37 +250,19 @@ test('reportes e importación solo para administrador', async () => {
   await rechaza(rpc('bpos_estado'), /sesión del POS no es válida/);
 });
 
-test('cuentas por cliente: pre-cuentas guardadas, sin nombres repetidos y factura con el cliente', async () => {
+test('cuentas por cliente: una sola pre-cuenta, sin nombres repetidos y factura con el cliente', async () => {
   const { rpc, comoUsuario } = await nuevaBase();
   await comoUsuario(CAJERO.id);
   const cat = await rpc('bpos_catalogo');
   const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
-  const cancha = cat.productos.find((p) => p.codigo === 'CAN-001');
   let c = await rpc('bpos_abrir_cuenta', { p_nombre: 'Laura Gómez' });
   await rechaza(rpc('bpos_abrir_cuenta', { p_nombre: 'laura gómez ' }), /Ya hay una cuenta abierta para/);
-  await rechaza(rpc('bpos_guardar_precuenta', { p_cuenta: c.id }), /No hay productos nuevos/);
-
-  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cancha.id, p_precio: 150000, p_nombre: 'Cancha 2 · 07:00–08:30' });
   c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
-  let r = await rpc('bpos_guardar_precuenta', { p_cuenta: c.id, p_nota: 'Partido de la mañana' });
-  assert.equal(r.numero, 1);
-  c = r.cuenta;
-  assert.equal(c.precuentas.length, 1);
-  assert.equal(c.precuentas[0].subtotal, 166000);
-  assert.ok(c.items.every((i) => i.precuenta_id === r.precuenta_id));
-
-  // Lo nuevo no se mezcla con la pre-cuenta guardada
   c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id });
-  assert.equal(c.items.length, 3);
-  const guardada = c.items.find((i) => i.producto_id === cerveza.id && i.precuenta_id);
-  await rechaza(rpc('bpos_cantidad_item', { p_item: guardada.id, p_cantidad: 5 }), /pre-cuenta guardada/);
-  r = await rpc('bpos_guardar_precuenta', { p_cuenta: c.id });
-  assert.equal(r.numero, 2);
-  assert.deepEqual(r.cuenta.precuentas.map((p) => p.subtotal), [166000, 8000]);
-  c = await rpc('bpos_quitar_item', { p_item: guardada.id, p_motivo: 'Se cobró de más' });
-  assert.equal(c.precuentas[0].subtotal, 150000);
+  assert.equal(c.items.length, 1, 'todo queda en una sola pre-cuenta');
+  assert.equal(Number(c.items[0].cantidad), 3);
+  assert.equal(c.precuentas, undefined);
 
-  // Otra cuenta no puede renombrarse como una abierta
   const otra = await rpc('bpos_abrir_cuenta', { p_nombre: 'Andrés' });
   await rechaza(rpc('bpos_editar_cuenta', { p_cuenta: otra.id, p_nombre: 'Laura Gómez' }), /Ya hay una cuenta abierta/);
   await rechaza(rpc('bpos_mover_items', { p_origen: c.id, p_items: [{ id: c.items[0].id }] }), /nombre del cliente/);
@@ -289,11 +271,86 @@ test('cuentas por cliente: pre-cuentas guardadas, sin nombres repetidos y factur
   c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'nequi', p_monto: c.saldo });
   c = await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
   assert.equal(c.cliente_nombre, 'Laura Gómez');
-  // Ya cerrada, se puede abrir otra cuenta con el mismo nombre
   const nueva = await rpc('bpos_abrir_cuenta', { p_nombre: 'Laura Gómez' });
-  assert.equal(nueva.estado, 'abierta');
+  assert.equal(nueva.estado, 'abierta', 'cerrada la cuenta, se puede abrir otra con el mismo nombre');
   const recientes = await rpc('bpos_clientes_recientes');
   assert.ok(recientes.some((x) => x.nombre === 'Laura Gómez'));
+});
+
+test('cambiar el valor de una línea: bajarlo pide motivo y queda en el reporte', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  const cat = await rpc('bpos_catalogo');
+  const clase = cat.productos.find((p) => p.codigo === 'CAN-010');
+  let c = await rpc('bpos_abrir_cuenta', { p_nombre: 'Sofía' });
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: clase.id });
+  const linea = c.items[0];
+  await rechaza(rpc('bpos_valor_item', { p_item: linea.id, p_importe: 120000 }), /motivo/);
+  c = await rpc('bpos_valor_item', { p_item: linea.id, p_importe: 120000, p_motivo: 'Paquete de 4 clases' });
+  assert.equal(c.items[0].importe, 120000);
+  assert.equal(c.items[0].importe_lista, 150000);
+  assert.equal(c.total, 120000);
+  await rechaza(rpc('bpos_cantidad_item', { p_item: linea.id, p_cantidad: 2 }), /valor modificado/);
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: clase.id });
+  assert.equal(c.items.length, 2, 'no se mezcla con la línea de valor modificado');
+  c = await rpc('bpos_valor_item', { p_item: c.items[1].id, p_importe: 150000 });
+  assert.equal(c.items[1].importe_manual, null, 'volver al precio de lista limpia el valor manual');
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'tarjeta', p_monto: c.saldo });
+  c = await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  assert.equal(c.total, 270000);
+  await comoUsuario(ADMIN.id);
+  const hoy = new Date(Date.now() - 6 * 3600000).toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const rep = await rpc('bpos_reporte', { p_desde: hoy, p_hasta: hoy });
+  assert.deepEqual(rep.valores_bajados, { n: 1, total: 30000 });
+  assert.equal(rep.subtotal, 270000);
+});
+
+test('dividir el valor de la cancha entre las pre-cuentas de varios clientes', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const cancha = cat.productos.find((p) => p.codigo === 'CAN-001');
+  const bolas = cat.productos.find((p) => p.codigo === 'TIE-001');
+  await rpc('bpos_ajustar_stock', { p_producto: bolas.id, p_stock_real: 10, p_motivo: 'Conteo' });
+  await comoUsuario(CAJERO.id);
+  let juan = await rpc('bpos_abrir_cuenta', { p_nombre: 'Juan Pérez' });
+  let pedro = await rpc('bpos_abrir_cuenta', { p_nombre: 'Pedro Ruiz' });
+  juan = await rpc('bpos_agregar_item', { p_cuenta: juan.id, p_producto: cancha.id, p_precio: 210000, p_nombre: 'Cancha 1 · 18:00–19:30' });
+  const linea = juan.items[0];
+
+  await rechaza(rpc('bpos_dividir_item', { p_item: linea.id, p_partes: [{ cuenta_id: pedro.id, monto: 210000 }] }), /deben sumar menos/);
+  await rechaza(rpc('bpos_dividir_item', { p_item: linea.id, p_partes: [{ cuenta_id: juan.id, monto: 1000 }] }), /ya está incluido/);
+  await rechaza(rpc('bpos_dividir_item', { p_item: linea.id, p_partes: [{ cuenta_id: pedro.id, monto: 1000 }, { nombre: 'pedro ruiz', monto: 1000 }] }), /repetido/);
+
+  const r = await rpc('bpos_dividir_item', { p_item: linea.id, p_partes: [
+    { cuenta_id: pedro.id, monto: 52500 }, { nombre: 'Ana Torres', monto: 52500 }, { nombre: 'Carlos', monto: 52500 },
+  ] });
+  assert.equal(r.origen.total, 52500);
+  assert.equal(r.destinos.length, 3);
+  assert.deepEqual(r.destinos.map((d) => d.nombre), ['Pedro Ruiz', 'Ana Torres', 'Carlos']);
+  assert.ok(r.destinos.every((d) => d.total === 52500 && d.items[0].nota === 'Compartido con Juan Pérez'));
+  assert.equal(r.origen.items[0].nota, 'Dividido entre 4');
+  const estado = await rpc('bpos_estado');
+  assert.equal(estado.cuentas.length, 4, 'Ana y Carlos quedaron con su cuenta abierta');
+  const cantidades = estado.cuentas.flatMap((c) => c.items).reduce((a, i) => a + Number(i.cantidad), 0);
+  assert.equal(Math.round(cantidades * 10000) / 10000, 1);
+
+  // Un tubo de bolas compartido entre 3: el inventario baja exactamente 1 al cerrar las tres cuentas
+  juan = await rpc('bpos_agregar_item', { p_cuenta: juan.id, p_producto: bolas.id });
+  const tubo = juan.items.find((i) => i.producto_id === bolas.id);
+  const r2 = await rpc('bpos_dividir_item', { p_item: tubo.id, p_partes: [{ cuenta_id: pedro.id, monto: 13333 }, { nombre: 'Carlos', monto: 13333 }] });
+  assert.equal(r2.origen.items.find((i) => i.producto_id === bolas.id).importe, 13334);
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  for (const c of (await rpc('bpos_estado')).cuentas) {
+    let x = c;
+    if (x.saldo > 0) x = await rpc('bpos_pagar', { p_cuenta: x.id, p_metodo: 'nequi', p_monto: x.saldo });
+    await rpc('bpos_cerrar_cuenta', { p_cuenta: x.id });
+  }
+  const cat2 = await rpc('bpos_catalogo');
+  assert.equal(Number(cat2.productos.find((p) => p.id === bolas.id).stock), 9);
+  const res = await rpc('bpos_turno_resumen');
+  assert.equal(res.total_pagos, 210000 + 40000);
 });
 
 test('la caja sigue abierta después de medianoche y la venta de madrugada cuenta en la jornada', async () => {
@@ -338,4 +395,41 @@ test('la caja sigue abierta después de medianoche y la venta de madrugada cuent
   const estado = await rpc('bpos_estado');
   assert.equal(estado.turno.id, cierre.siguiente.id);
   assert.equal(estado.turno.base, 100000);
+});
+
+test('migración: el esquema nuevo corre sobre una base de la versión 2 con datos', async () => {
+  const schemaV2 = readFileSync(new URL('./schema-v2.sql', import.meta.url), 'utf8');
+  const db = await PGlite.create();
+  await prepararEsquema(db, { shimSql, schemaSql: schemaV2 });
+  let { rpc, comoUsuario } = crearRpc(db);
+  await comoUsuario(CAJERO.id);
+  const cat = await rpc('bpos_catalogo');
+  const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
+  let c = await rpc('bpos_abrir_cuenta', { p_nombre: 'Cliente v2' });
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
+  await rpc('bpos_guardar_precuenta', { p_cuenta: c.id });
+  c = (await rpc('bpos_estado')).cuentas[0];
+  assert.equal(c.precuentas.length, 1);
+
+  await db.exec(schemaSql);
+  ({ rpc, comoUsuario } = crearRpc(db));
+  await comoUsuario(CAJERO.id);
+  c = (await rpc('bpos_estado')).cuentas[0];
+  assert.equal(c.precuentas, undefined);
+  assert.equal(c.total, 16000, 'los productos de la pre-cuenta se conservan');
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id });
+  assert.equal(Number(c.items[0].cantidad), 3);
+  await rechaza(rpc('bpos_guardar_precuenta', { p_cuenta: c.id }), /Función desconocida/);
+});
+
+test('registrar usuarios: solo la clave secreta (service_role) puede', async () => {
+  const { db } = await nuevaBase();
+  await db.query(`insert into auth.users (id, email) values ('00000000-0000-4000-8000-000000000003', 'nuevo@pos')`);
+  await db.exec('set role authenticated');
+  await assert.rejects(db.query(`select public.bpos__registrar_usuario('00000000-0000-4000-8000-000000000003', 'nuevo', 'Nuevo', 'cajero')`), /permission denied/);
+  await db.exec('reset role');
+  await db.exec('set role service_role');
+  const r = await db.query(`select public.bpos__registrar_usuario('00000000-0000-4000-8000-000000000003', 'Nuevo', 'Mesero nuevo', 'cajero') as r`);
+  assert.equal(r.rows[0].r.usuario, 'nuevo');
+  await db.exec('reset role');
 });

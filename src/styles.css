@@ -98,7 +98,7 @@ textarea { min-height: 70px; resize: vertical; }
   .marca { margin-right: auto; }
   .tabs { order: 5; flex-basis: 100%; flex-wrap: nowrap; overflow-x: auto; }
   .tab { flex: none; }
-  .usuario > span { display: none; }
+  .usuario > .btn:first-child { display: none; }
 }
 .demo-aviso { background: #fff6cf; color: #6b5300; font-size: 13px; padding: 6px max(2vw, 12px); border-bottom: 1px solid #ecd98a; }
 .contenido { overflow: auto; }
@@ -157,6 +157,9 @@ textarea { min-height: 70px; resize: vertical; }
 .linea .nota { font-size: 12px; color: var(--suave); }
 .linea .imp { font-weight: 700; text-align: right; }
 .linea .stepper { justify-self: start; }
+.linea .linea-acc { justify-content: flex-end; gap: 2px; flex-wrap: nowrap; }
+.linea .linea-acc .btn { padding: 0 8px; }
+.tachado { text-decoration: line-through; font-weight: 400; }
 .stepper { display: inline-flex; align-items: center; border: 1px solid var(--linea-2); border-radius: 10px; overflow: hidden; }
 .stepper button { width: 40px; height: 36px; border: 0; background: var(--papel); font-size: 20px; cursor: pointer; font-weight: 700; color: var(--bahia); }
 .stepper button:hover { background: var(--arena); }

@@ -44,7 +44,7 @@ function Pestanas({ cuentas, sel, onSel, onNueva, onRapida }) {
         {lista.map((c) => (
           <button key={c.id} role="tab" className="pestana" aria-selected={c.id === sel} onClick={() => onSel(c.id)} title={c.nombre}>
             <b>{c.nombre}</b>
-            <span className="num">{pesos(c.saldo)}{c.precuentas.length > 0 && <i className="n-pre">{c.precuentas.length}</i>}</span>
+            <span className="num">{pesos(c.saldo)}</span>
           </button>
         ))}
       </div>
@@ -68,11 +68,11 @@ function Resumen({ onSel, onNueva, onRapida }) {
         <div className="tarjeta"><span>Caja</span><b style={{ fontSize: 20 }}>{estado.turno ? `N° ${estado.turno.numero} abierta` : 'Cerrada'}</b>
           {estado.turno && <span className="peq">desde {hora(estado.turno.abierto_en)} · {duracion(minutosDesde(estado.turno.abierto_en, estado.ahora))}</span>}</div>
       </div>
-      {!estado.turno && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '8px 12px' }}>La caja está cerrada: puedes abrir cuentas y guardar pre-cuentas, pero para cobrar hay que abrir la caja.</div>}
+      {!estado.turno && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '8px 12px' }}>La caja está cerrada: puedes abrir cuentas y sumar consumos, pero para cobrar hay que abrir la caja.</div>}
       {estado.cuentas.length === 0 ? (
         <div className="tarjeta vacio" style={{ display: 'grid', gap: 14, justifyItems: 'center' }}>
           <b style={{ fontSize: 18, color: 'var(--tinta)' }}>No hay cuentas abiertas</b>
-          <span>Abre una cuenta con el nombre del cliente para ir sumando consumos y pre-cuentas.</span>
+          <span>Abre una cuenta con el nombre del cliente para ir sumando sus consumos en su pre-cuenta.</span>
           <div className="fila"><button className="btn" onClick={onRapida}>Venta rápida</button><button className="btn cobrar" onClick={onNueva}>+ Abrir cuenta a un cliente</button></div>
         </div>
       ) : (
@@ -80,10 +80,7 @@ function Resumen({ onSel, onNueva, onRapida }) {
           {estado.cuentas.map((c) => (
             <button key={c.id} className="cliente" onClick={() => onSel(c.id)}>
               <div className="fila entre"><b>{c.nombre}</b><span className="precio">{pesos(c.saldo)}</span></div>
-              <span className="peq suave">
-                {c.precuentas.length ? `${c.precuentas.length} pre-cuenta${c.precuentas.length === 1 ? '' : 's'}` : 'Sin pre-cuentas'}
-                {c.items.some((i) => !i.precuenta_id) ? ' · con productos sin guardar' : ''}
-              </span>
+              <span className="peq suave">{c.items.length ? `${c.items.length} producto${c.items.length === 1 ? '' : 's'} en la pre-cuenta` : 'Pre-cuenta vacía'}</span>
               <span className="peq suave">Desde {hora(c.abierta_en)} · hace {duracion(minutosDesde(c.abierta_en, estado.ahora))}{c.pagado > 0 ? ` · abonó ${pesos(c.pagado)}` : ''}</span>
             </button>
           ))}
@@ -138,7 +135,6 @@ function NuevaCuenta({ onCerrar, onLista }) {
 function CuentaView({ cuenta, onCerrada }) {
   const { catalogo, llamar, ponerCuenta, avisar, imprimir } = usePos();
   const [modal, setModal] = useState(null);
-  const [guardando, setGuardando] = useState(false);
   const cola = useRef(Promise.resolve());
   const ticketRef = useRef(null);
 
@@ -154,20 +150,7 @@ function CuentaView({ cuenta, onCerrada }) {
     if (q <= 0) return setModal({ tipo: 'quitar', item });
     try { ponerCuenta(await llamar('bpos_cantidad_item', { p_item: item.id, p_cantidad: q })); } catch { /* aviso */ }
   };
-  const guardarPre = async (conImpresion) => {
-    setGuardando(true);
-    try {
-      await cola.current;
-      const r = await llamar('bpos_guardar_precuenta', { p_cuenta: cuenta.id });
-      ponerCuenta(r.cuenta);
-      avisar(`Pre-cuenta ${r.numero} guardada`);
-      if (conImpresion) imprimir({ tipo: 'precuenta', datos: r.cuenta, precuenta: r.precuenta_id });
-    } catch { /* aviso */ } finally { setGuardando(false); }
-  };
-
-  const nuevos = cuenta.items.filter((i) => !i.precuenta_id);
-  const porPre = (id) => cuenta.items.filter((i) => i.precuenta_id === id);
-  const totalNuevos = nuevos.reduce((a, i) => a + i.importe, 0);
+  const imprimirPre = async () => { await cola.current; imprimir({ tipo: 'precuenta', datos: cuenta }); };
 
   return (
     <>
@@ -182,52 +165,44 @@ function CuentaView({ cuenta, onCerrada }) {
         <Catalogo catalogo={catalogo} onElegir={agregar} />
         <div className="ticket" ref={ticketRef}>
           <div className="tarjeta" style={{ display: 'grid', gap: 12 }}>
-            <div className="fila entre"><h3>Nuevo{nuevos.length ? ` · ${pesos(totalNuevos)}` : ''}</h3>{nuevos.length > 0 && <span className="etiqueta ambar">sin guardar</span>}</div>
+            <div className="fila entre"><h3>Pre-cuenta</h3><button className="btn chico" disabled={!cuenta.items.length} onClick={() => imprimirPre()}>Imprimir pre-cuenta</button></div>
             <div className="lineas">
-              {nuevos.length === 0 && <div className="vacio peq">Toca productos para agregarlos. Luego guárdalos como pre-cuenta.</div>}
-              {nuevos.map((i) => (
-                <div className="linea" key={i.id}>
-                  <div><div className="nom">{i.nombre}</div><div className="peq suave">{pesos(i.precio)} c/u</div></div>
-                  <div className="imp num">{pesos(i.importe)}</div>
-                  <div className="stepper" aria-label={`Cantidad de ${i.nombre}`}>
-                    <button onClick={() => cambiarCantidad(i, Number(i.cantidad) - 1)} aria-label="Quitar uno">−</button>
-                    <span className="num">{num(i.cantidad)}</span>
-                    <button onClick={() => cambiarCantidad(i, Number(i.cantidad) + 1)} aria-label="Agregar uno">+</button>
-                  </div>
-                  <button className="btn chico fantasma peligro" onClick={() => setModal({ tipo: 'quitar', item: i })} style={{ justifySelf: 'end' }}>Quitar</button>
-                </div>
-              ))}
-            </div>
-            {nuevos.length > 0 && (
-              <div className="rejilla2" style={{ gap: 8 }}>
-                <button className="btn" disabled={guardando} onClick={() => guardarPre(false)}>Guardar pre-cuenta</button>
-                <button className="btn primario" disabled={guardando} onClick={() => guardarPre(true)}>Guardar e imprimir</button>
-              </div>
-            )}
-
-            {cuenta.precuentas.length > 0 && (
-              <div className="precuentas">
-                {cuenta.precuentas.map((p, k) => (
-                  <details key={p.id} open={k === cuenta.precuentas.length - 1 && nuevos.length === 0}>
-                    <summary>
-                      <span><b>Pre-cuenta {p.numero}</b> <span className="peq suave">· {hora(p.creado_en)} · {p.creado_por}</span></span>
-                      <b className="num">{pesos(p.subtotal)}</b>
-                    </summary>
-                    {porPre(p.id).map((i) => (
-                      <div className="linea" key={i.id}>
-                        <div><div className="nom">{num(i.cantidad)} × {i.nombre}</div><div className="peq suave">{pesos(i.precio)} c/u</div></div>
-                        <div className="imp num">{pesos(i.importe)}</div>
-                        <span />
-                        <button className="btn chico fantasma peligro" onClick={() => setModal({ tipo: 'quitar', item: i })} style={{ justifySelf: 'end' }}>Quitar</button>
+              {cuenta.items.length === 0 && <div className="vacio peq">Toca productos para agregarlos a la pre-cuenta de {cuenta.nombre}.</div>}
+              {cuenta.items.map((i) => {
+                const manual = i.importe_manual != null;
+                const compartido = esCompartido(i);
+                return (
+                  <div className="linea" key={i.id}>
+                    <div>
+                      <div className="nom">{i.nombre}</div>
+                      <div className="peq suave">
+                        {manual ? (i.nota || 'Valor modificado') : `${pesos(i.precio)} c/u${i.nota ? ` · ${i.nota}` : ''}`}
                       </div>
-                    ))}
-                    <div className="fila fin" style={{ padding: '8px 0 4px' }}>
-                      <button className="btn chico" onClick={() => imprimir({ tipo: 'precuenta', datos: cuenta, precuenta: p.id })}>Reimprimir pre-cuenta {p.numero}</button>
                     </div>
-                  </details>
-                ))}
-              </div>
-            )}
+                    <div className="imp num">
+                      {pesos(i.importe)}
+                      {manual && !compartido && i.importe_lista !== i.importe && <div className="peq suave tachado">{pesos(i.importe_lista)}</div>}
+                    </div>
+                    <div className="fila" style={{ gap: 6 }}>
+                      {manual
+                        ? <span className="etiqueta">{compartido ? 'Compartido' : 'Valor a mano'}</span>
+                        : (
+                          <div className="stepper" aria-label={`Cantidad de ${i.nombre}`}>
+                            <button onClick={() => cambiarCantidad(i, Number(i.cantidad) - 1)} aria-label="Quitar uno">−</button>
+                            <span className="num">{num(i.cantidad)}</span>
+                            <button onClick={() => cambiarCantidad(i, Number(i.cantidad) + 1)} aria-label="Agregar uno">+</button>
+                          </div>
+                        )}
+                    </div>
+                    <div className="fila linea-acc">
+                      <button className="btn chico fantasma" onClick={() => setModal({ tipo: 'valor', item: i })}>Valor</button>
+                      <button className="btn chico fantasma" onClick={() => setModal({ tipo: 'dividir', item: i })}>Dividir</button>
+                      <button className="btn chico fantasma peligro" onClick={() => setModal({ tipo: 'quitar', item: i })}>Quitar</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
             <Totales c={cuenta} />
             {cuenta.pagos.length > 0 && (
@@ -242,8 +217,7 @@ function CuentaView({ cuenta, onCerrada }) {
             </button>
             <div className="acciones">
               <button className="btn" onClick={() => setModal({ tipo: 'cancha', producto: catalogo.productos.find((p) => p.es_cancha && p.activo) })}>Cancha</button>
-              <button className="btn" disabled={!cuenta.items.length} onClick={() => imprimir({ tipo: 'estado', datos: cuenta })}>Estado de cuenta</button>
-              <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'mover' })}>Dividir</button>
+              <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'mover' })}>Pasar a otro</button>
               <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'descuento' })}>Descuento</button>
               <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'propina' })}>Propina</button>
               <button className="btn peligro" onClick={() => setModal({ tipo: 'anular' })}>Anular</button>
@@ -254,12 +228,12 @@ function CuentaView({ cuenta, onCerrada }) {
 
       <div className="barra-movil">
         <div className="info"><span className="peq suave">{cuenta.nombre}</span><b>{pesos(cuenta.saldo)}</b></div>
-        <button className="btn" onClick={() => ticketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>Ver cuenta</button>
+        <button className="btn" onClick={() => ticketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>Pre-cuenta</button>
         <button className="btn cobrar" disabled={cuenta.items.length === 0} onClick={() => setModal({ tipo: 'cobrar' })}>Cobrar</button>
       </div>
 
       {modal?.tipo === 'cancha' && (modal.producto
-        ? <CanchaModal cuenta={cuenta} producto={modal.producto} onCerrar={() => setModal(null)} />
+        ? <CanchaModal cuenta={cuenta} producto={modal.producto} onCerrar={() => setModal(null)} onRepartir={(item) => setModal({ tipo: 'dividir', item })} />
         : <Modal titulo="Falta el producto de cancha" onCerrar={() => setModal(null)}><p>Activa en Inventario un producto marcado como «es cancha».</p></Modal>)}
       {modal?.tipo === 'libre' && <PrecioLibre cuenta={cuenta} producto={modal.producto} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'cobrar' && <CobroModal cuenta={cuenta} onCerrar={() => setModal(null)} onCerrada={onCerrada} />}
@@ -267,6 +241,8 @@ function CuentaView({ cuenta, onCerrada }) {
       {modal?.tipo === 'descuento' && <DescuentoModal cuenta={cuenta} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'propina' && <PropinaModal cuenta={cuenta} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'editar' && <EditarCuenta cuenta={cuenta} onCerrar={() => setModal(null)} />}
+      {modal?.tipo === 'valor' && <ValorModal item={modal.item} onCerrar={() => setModal(null)} />}
+      {modal?.tipo === 'dividir' && <DividirModal cuenta={cuenta} item={modal.item} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'quitar' && (
         <PedirTexto titulo={`Quitar ${modal.item.nombre}`} mensaje="Queda registrado quién lo quitó y por qué." boton="Quitar" peligro
           onCerrar={() => setModal(null)}
@@ -279,6 +255,129 @@ function CuentaView({ cuenta, onCerrada }) {
           onAceptar={async (m) => { ponerCuenta(await llamar('bpos_anular_cuenta', { p_cuenta: cuenta.id, p_motivo: m })); avisar('Cuenta anulada'); onCerrada(); }} />
       )}
     </>
+  );
+}
+
+/** Línea que es parte de un valor repartido entre clientes. */
+const esCompartido = (i) => i.importe_manual != null && /Compartido|Dividido/.test(i.nota || '');
+
+/** Cambiar el valor total de una línea de la pre-cuenta. */
+function ValorModal({ item, onCerrar }) {
+  const { llamar, ponerCuenta, avisar } = usePos();
+  const [valor, setValor] = useState(item.importe);
+  const [motivo, setMotivo] = useState('');
+  const baja = Number(valor) < item.importe;
+  const ok = valor !== '' && (!baja || motivo.trim().length >= 3);
+  const guardar = async (v) => {
+    ponerCuenta(await llamar('bpos_valor_item', { p_item: item.id, p_importe: v, p_motivo: motivo || null }));
+    avisar('Valor actualizado'); onCerrar();
+  };
+  return (
+    <Modal titulo={`Valor de ${item.nombre}`} onCerrar={onCerrar} pie={<>
+      {item.importe_manual != null && !esCompartido(item) && <button className="btn" style={{ marginRight: 'auto' }} onClick={() => guardar(item.importe_lista).catch(() => {})}>Volver a {pesos(item.importe_lista)}</button>}
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn primario" disabled={!ok} onClick={() => guardar(Number(valor)).catch(() => {})}>Guardar</button>
+    </>}>
+      <p className="peq suave" style={{ margin: 0 }}>
+        {esCompartido(item) ? `Parte compartida (${item.nota}).` : `${num(item.cantidad)} × ${pesos(item.precio)} = ${pesos(item.importe_lista)} de lista.`} Para repartirlo entre varios clientes usa «Dividir».
+      </p>
+      <Dinero etiqueta="Valor de esta línea en la pre-cuenta" valor={valor} onCambio={setValor} grande />
+      {baja && <Campo etiqueta="Motivo (obligatorio al bajar el valor)"><input value={motivo} onChange={(e) => setMotivo(e.target.value)} maxLength={120} placeholder="Ej. paquete de clases, precio convenido" /></Campo>}
+    </Modal>
+  );
+}
+
+/** Reparte el valor de una línea entre la pre-cuenta de este cliente y las de otros clientes. */
+function DividirModal({ cuenta, item, onCerrar }) {
+  const { estado, llamar, ponerCuenta, avisar } = usePos();
+  const otras = estado.cuentas.filter((c) => c.id !== cuenta.id);
+  const [elegidas, setElegidas] = useState([]);
+  const [nuevos, setNuevos] = useState([]);
+  const [nombreNuevo, setNombreNuevo] = useState('');
+  const [manual, setManual] = useState(false);
+  const [montos, setMontos] = useState({});
+  const [ocupado, setOcupado] = useState(false);
+  const total = item.importe;
+  const participantes = [
+    ...elegidas.map((id) => ({ clave: id, cuenta_id: id, nombre: otras.find((c) => c.id === id)?.nombre })),
+    ...nuevos.map((n) => ({ clave: `n:${n}`, nombre: n })),
+  ];
+  const n = participantes.length + 1;
+  const igual = Math.floor(total / n);
+  const montoDe = (p) => (manual ? Number(montos[p.clave]) || 0 : igual);
+  const sumaOtros = participantes.reduce((a, p) => a + montoDe(p), 0);
+  const resto = total - sumaOtros;
+  const valido = participantes.length > 0 && resto > 0 && participantes.every((p) => montoDe(p) > 0);
+
+  const alternar = (id) => setElegidas((x) => (x.includes(id) ? x.filter((y) => y !== id) : [...x, id]));
+  const agregarNuevo = () => {
+    const v = nombreNuevo.trim().replace(/\s+/g, ' ');
+    if (!v) return;
+    const abierta = otras.find((c) => c.nombre.toLowerCase() === v.toLowerCase());
+    if (abierta) { if (!elegidas.includes(abierta.id)) setElegidas([...elegidas, abierta.id]); }
+    else if (v.toLowerCase() !== cuenta.nombre.toLowerCase() && !nuevos.some((x) => x.toLowerCase() === v.toLowerCase())) setNuevos([...nuevos, v]);
+    setNombreNuevo('');
+  };
+  const dividir = async () => {
+    setOcupado(true);
+    try {
+      const r = await llamar('bpos_dividir_item', {
+        p_item: item.id,
+        p_partes: participantes.map((p) => (p.cuenta_id ? { cuenta_id: p.cuenta_id, monto: montoDe(p) } : { nombre: p.nombre, monto: montoDe(p) })),
+      });
+      ponerCuenta(r.origen);
+      for (const d of r.destinos) ponerCuenta(d);
+      avisar(`${item.nombre} dividido entre ${n} clientes`); onCerrar();
+    } catch { setOcupado(false); }
+  };
+
+  return (
+    <Modal titulo={`Dividir ${item.nombre}`} ancho onCerrar={onCerrar} pie={<>
+      <span className="suave" style={{ marginRight: 'auto' }}>{n} clientes · total {pesos(total)}</span>
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn primario" disabled={!valido || ocupado} onClick={dividir}>Dividir</button>
+    </>}>
+      <p className="peq suave" style={{ margin: 0 }}>Cada cliente recibe su parte en su propia pre-cuenta. Si el cliente no tiene cuenta abierta, se le abre con su nombre.</p>
+      <div className="rejilla2" style={{ alignItems: 'start' }}>
+        <div style={{ display: 'grid', gap: 10 }}>
+          <h3>¿Entre quiénes?</h3>
+          <label className="check"><input type="checkbox" checked disabled /> <b>{cuenta.nombre}</b> <span className="peq suave">(esta cuenta)</span></label>
+          {otras.map((c) => (
+            <label key={c.id} className="check"><input type="checkbox" checked={elegidas.includes(c.id)} onChange={() => alternar(c.id)} /> {c.nombre}</label>
+          ))}
+          {nuevos.map((v) => (
+            <label key={v} className="check"><input type="checkbox" checked onChange={() => setNuevos(nuevos.filter((x) => x !== v))} /> {v} <span className="etiqueta verde">cuenta nueva</span></label>
+          ))}
+          <div className="fila">
+            <input value={nombreNuevo} onChange={(e) => setNombreNuevo(e.target.value)} placeholder="Otro cliente (nombre)" maxLength={80}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); agregarNuevo(); } }} style={{ flex: 1 }} />
+            <button className="btn" onClick={agregarNuevo} disabled={!nombreNuevo.trim()}>Agregar</button>
+          </div>
+        </div>
+        <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
+          <div className="fila entre">
+            <h3>Valor de cada uno</h3>
+            <Seg etiqueta="Forma de dividir" valor={manual} onCambio={(v) => { setManual(v); if (v) setMontos(Object.fromEntries(participantes.map((p) => [p.clave, igual]))); }}
+              opciones={[{ valor: false, texto: 'Iguales' }, { valor: true, texto: 'A mano' }]} />
+          </div>
+          {participantes.length === 0 && <div className="vacio peq">Elige al menos otro cliente.</div>}
+          {participantes.map((p) => (
+            <div key={p.clave} className="fila entre">
+              <span>{p.nombre}</span>
+              {manual
+                ? <div style={{ width: 150 }}><Dinero valor={montos[p.clave] ?? ''} onCambio={(v) => setMontos({ ...montos, [p.clave]: v })} /></div>
+                : <b className="num">{pesos(igual)}</b>}
+            </div>
+          ))}
+          {participantes.length > 0 && (
+            <div className={`fila entre resultado ${resto > 0 ? 'cuadra' : 'falta'}`} style={{ padding: '10px 12px' }}>
+              <span>{cuenta.nombre} (el resto)</span><b className="num" style={{ fontSize: 20 }}>{pesos(resto)}</b>
+            </div>
+          )}
+          {participantes.length > 0 && resto <= 0 && <div className="peq alerta-txt">A {cuenta.nombre} le debe quedar una parte mayor que 0.</div>}
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -337,7 +436,7 @@ function Catalogo({ catalogo, onElegir }) {
 /* ------------------------------------------------------------------ */
 /* Modales de la cuenta                                                 */
 /* ------------------------------------------------------------------ */
-function CanchaModal({ cuenta, producto, onCerrar }) {
+function CanchaModal({ cuenta, producto, onCerrar, onRepartir }) {
   const { config, llamar, ponerCuenta, avisar } = usePos();
   const cfg = config.canchas || {};
   const nombres = cfg.nombres?.length ? cfg.nombres : ['Cancha 1', 'Cancha 2'];
@@ -349,9 +448,12 @@ function CanchaModal({ cuenta, producto, onCerrar }) {
   const [precio, setPrecio] = useState(null);
   const valor = precio ?? calc.total;
   const nombre = `${cancha} · ${inicio}–${calc.fin}`;
+  const [repartir, setRepartir] = useState(false);
   const agregar = async () => {
     const c = await llamar('bpos_agregar_item', { p_cuenta: cuenta.id, p_producto: producto.id, p_cantidad: 1, p_precio: valor, p_nombre: nombre });
-    ponerCuenta(c); avisar(`${nombre} agregada`); onCerrar();
+    ponerCuenta(c); avisar(`${nombre} agregada`);
+    const nueva = [...c.items].reverse().find((i) => i.nombre === nombre);
+    if (repartir && nueva) onRepartir(nueva); else onCerrar();
   };
   return (
     <Modal titulo="Alquiler de cancha" onCerrar={onCerrar} pie={<>
@@ -377,6 +479,7 @@ function CanchaModal({ cuenta, producto, onCerrar }) {
         {calc.fuera && <div className="peq alerta-txt">Parte del horario no tiene tarifa: escribe el precio.</div>}
       </div>
       <Dinero etiqueta="Precio a cobrar (puedes ajustarlo)" valor={valor} onCambio={(v) => setPrecio(v === '' ? 0 : v)} />
+      <label className="check"><input type="checkbox" checked={repartir} onChange={(e) => setRepartir(e.target.checked)} /> Repartir el valor entre varios clientes</label>
     </Modal>
   );
 }
@@ -482,7 +585,11 @@ function MoverModal({ cuenta, onCerrar }) {
   const [nombre, setNombre] = useState('');
   const otras = estado.cuentas.filter((c) => c.id !== cuenta.id);
   const elegidos = Object.entries(cant).filter(([, q]) => q > 0);
-  const valor = elegidos.reduce((a, [id, q]) => a + (cuenta.items.find((i) => i.id === id)?.precio || 0) * q, 0);
+  const valor = elegidos.reduce((a, [id, q]) => {
+    const i = cuenta.items.find((x) => x.id === id);
+    if (!i) return a;
+    return a + (i.importe_manual != null ? i.importe : Math.round(i.precio * q));
+  }, 0);
   const mover = async () => {
     const r = await llamar('bpos_mover_items', {
       p_origen: cuenta.id, p_items: elegidos.map(([id, q]) => ({ id, cantidad: q })),
@@ -492,23 +599,28 @@ function MoverModal({ cuenta, onCerrar }) {
     avisar(`Movido a ${r.destino.nombre}`); onCerrar();
   };
   return (
-    <Modal titulo="Dividir cuenta" ancho onCerrar={onCerrar} pie={<>
+    <Modal titulo="Pasar productos a otro cliente" ancho onCerrar={onCerrar} pie={<>
       <span className="suave" style={{ marginRight: 'auto' }}>Pasa {pesos(valor)}</span>
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       <button className="btn primario" disabled={!elegidos.length || (!destino && !nombre.trim())} onClick={() => mover().catch(() => {})}>Mover</button>
     </>}>
-      <p className="peq suave" style={{ margin: 0 }}>Elige qué consumos pasan a la cuenta de otro cliente. Para repartir el valor en partes iguales usa «Dividir el saldo» al cobrar.</p>
+      <p className="peq suave" style={{ margin: 0 }}>Elige qué consumos pasan a la pre-cuenta de otro cliente. Para repartir el valor de un producto entre varios, usa «Dividir» en esa línea.</p>
       <div className="lineas" style={{ maxHeight: 320, margin: 0, border: '1px solid var(--linea)', borderRadius: 10 }}>
         {cuenta.items.map((i) => {
           const q = cant[i.id] || 0;
+          const manual = i.importe_manual != null;
           return (
             <div className="linea" key={i.id}>
-              <div><div className="nom">{i.nombre}</div><div className="peq suave">{num(i.cantidad)} × {pesos(i.precio)}</div></div>
-              <div className="stepper">
-                <button onClick={() => setCant({ ...cant, [i.id]: Math.max(0, q - 1) })} aria-label="Menos">−</button>
-                <span className="num">{q}</span>
-                <button onClick={() => setCant({ ...cant, [i.id]: Math.min(Number(i.cantidad), q + 1) })} aria-label="Más">+</button>
-              </div>
+              <div><div className="nom">{i.nombre}</div><div className="peq suave">{manual ? `${pesos(i.importe)} · se pasa completo` : `${num(i.cantidad)} × ${pesos(i.precio)}`}</div></div>
+              {manual ? (
+                <label className="check"><input type="checkbox" checked={q > 0} onChange={(e) => setCant({ ...cant, [i.id]: e.target.checked ? Number(i.cantidad) : 0 })} /> Pasar</label>
+              ) : (
+                <div className="stepper">
+                  <button onClick={() => setCant({ ...cant, [i.id]: Math.max(0, q - 1) })} aria-label="Menos">−</button>
+                  <span className="num">{q}</span>
+                  <button onClick={() => setCant({ ...cant, [i.id]: Math.min(Number(i.cantidad), q + 1) })} aria-label="Más">+</button>
+                </div>
+              )}
             </div>
           );
         })}

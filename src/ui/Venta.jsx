@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { usePos, Modal, Dinero, Campo, Seg, PedirTexto } from './comun.jsx';
+import { usePos, Modal, Dinero, Campo, Seg, PedirTexto, Confirmar } from './comun.jsx';
 import { pesos, num, hora, minutosDesde, duracion, metodoNombre } from '../lib/format.js';
 import { horarios, horaSugerida, precioCancha } from '../lib/canchas.js';
 import { BuscarCliente, FichaCliente, CamposCliente, nombreCliente, partirNombre, clienteEditable, correoValido, telVisible } from './Clientes.jsx';
 
-const MOTIVOS_QUITAR = ['Lo marcaron por error', 'El cliente no lo quiso', 'Se derramó o se dañó', 'Producto agotado', 'Se cobró en otra cuenta'];
 
 /* ------------------------------------------------------------------ */
 /* Venta: una pestaña por cliente con cuenta abierta                    */
@@ -146,17 +145,11 @@ function CuentaView({ cuenta, onCerrada }) {
       try { ponerCuenta(await llamar('bpos_agregar_item', { p_cuenta: cuenta.id, p_producto: p.id, p_cantidad: 1 })); } catch { /* aviso ya mostrado */ }
     });
   };
-  // Quitar o bajar la cantidad: si es corregir un toque de hace menos de 2 minutos pasa de una;
-  // si no, el servidor pide el motivo y queda en el historial de cancelaciones.
-  const pideMotivo = (e) => /motivo para quitar/.test(e?.message || '');
-  const quitar = async (item) => {
-    try { ponerCuenta(await llamar('bpos_quitar_item', { p_item: item.id }, { silencioso: true })); }
-    catch (e) { if (pideMotivo(e)) setModal({ tipo: 'quitar', item }); else avisar(e.message, 'error'); }
-  };
+  // Quitar productos o bajar cantidades no pide motivo ni deja rastro.
+  const quitar = (item) => setModal({ tipo: 'quitar', item });
   const cambiarCantidad = async (item, q) => {
     if (q <= 0) return quitar(item);
-    try { ponerCuenta(await llamar('bpos_cantidad_item', { p_item: item.id, p_cantidad: q }, { silencioso: true })); }
-    catch (e) { if (pideMotivo(e)) setModal({ tipo: 'reducir', item, q }); else avisar(e.message, 'error'); }
+    try { ponerCuenta(await llamar('bpos_cantidad_item', { p_item: item.id, p_cantidad: q })); } catch { /* aviso ya mostrado */ }
   };
   const imprimirPre = async () => { await cola.current; imprimir({ tipo: 'precuenta', datos: cuenta }); };
 
@@ -253,17 +246,10 @@ function CuentaView({ cuenta, onCerrada }) {
       {modal?.tipo === 'valor' && <ValorModal item={modal.item} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'dividir' && <DividirModal cuenta={cuenta} item={modal.item} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'quitar' && (
-        <PedirTexto titulo={`Quitar ${modal.item.nombre}`} boton={`Quitar ${pesos(modal.item.importe)}`} peligro minimo={5} sugerencias={MOTIVOS_QUITAR}
-          mensaje="Sale de la pre-cuenta sin pagarse: queda en el historial de cancelaciones y en el cierre de caja con tu nombre y el motivo."
+        <Confirmar titulo={`Quitar ${modal.item.nombre}`} boton={`Quitar ${pesos(modal.item.importe)}`} peligro
+          mensaje={`Se quita de la pre-cuenta de ${cuenta.nombre}.`}
           onCerrar={() => setModal(null)}
-          onAceptar={async (m) => ponerCuenta(await llamar('bpos_quitar_item', { p_item: modal.item.id, p_motivo: m }))} />
-      )}
-      {modal?.tipo === 'reducir' && (
-        <PedirTexto titulo={`Quitar ${num(Number(modal.item.cantidad) - modal.q)} ${modal.item.nombre}`} peligro minimo={5} sugerencias={MOTIVOS_QUITAR}
-          boton={`Quitar ${pesos(modal.item.precio * (Number(modal.item.cantidad) - modal.q))}`}
-          mensaje="Sale de la pre-cuenta sin pagarse: queda en el historial de cancelaciones y en el cierre de caja con tu nombre y el motivo."
-          onCerrar={() => setModal(null)}
-          onAceptar={async (m) => ponerCuenta(await llamar('bpos_cantidad_item', { p_item: modal.item.id, p_cantidad: modal.q, p_motivo: m }))} />
+          onAceptar={async () => ponerCuenta(await llamar('bpos_quitar_item', { p_item: modal.item.id }))} />
       )}
       {modal?.tipo === 'anular' && (
         <PedirTexto titulo={`Cancelar la pre-cuenta de ${cuenta.nombre}`} boton="Cancelar pre-cuenta" peligro minimo={10} multilinea

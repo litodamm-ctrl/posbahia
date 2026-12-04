@@ -158,8 +158,6 @@ export default function Reportes() {
               <h3 style={{ marginBottom: 8 }}>Control</h3>
               <table className="apilar"><tbody>
                 <tr><td>Pre-cuentas canceladas sin pagar</td><td className="n">{r.cancelaciones?.precuenta.n ?? 0} · {pesos(r.cancelaciones?.precuenta.valor ?? 0)}</td></tr>
-                <tr><td>Productos quitados con motivo</td><td className="n">{r.cancelaciones?.producto.n ?? 0} · {pesos(r.cancelaciones?.producto.valor ?? 0)}</td></tr>
-                <tr><td className="suave">Líneas quitadas en total (con correcciones al digitar)</td><td className="n suave">{r.items_anulados.n} · {pesos(r.items_anulados.total)}</td></tr>
                 <tr><td>Valores bajados a mano</td><td className="n">{r.valores_bajados?.n ?? 0} · {pesos(r.valores_bajados?.total ?? 0)}</td></tr>
                 <tr><td>Comprobantes anulados</td><td className="n">{r.cancelaciones?.comprobante.n ?? 0} · {pesos(r.cancelaciones?.comprobante.valor ?? 0)}</td></tr>
                 <tr><td>Descuentos dados</td><td className="n">{pesos(r.descuentos)}</td></tr>
@@ -178,7 +176,7 @@ export default function Reportes() {
                   <tr key={x.id}>
                     <td data-l="Fecha">{fechaHora(x.creado_en)}</td>
                     <td data-l="Caja">{x.caja ?? '—'}</td>
-                    <td data-l="Qué"><span className={`etiqueta ${x.tipo === 'producto' ? 'ambar' : 'roja'}`}>{TIPO_CANCEL[x.tipo]}</span></td>
+                    <td data-l="Qué"><span className="etiqueta roja">{TIPO_CANCEL[x.tipo]}</span></td>
                     <td data-l="Cuenta">{x.cuenta}</td>
                     <td data-l="Detalle" className="peq">{(x.items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ') || 'Vacía'}</td>
                     <td data-l="Por">{x.por}</td>

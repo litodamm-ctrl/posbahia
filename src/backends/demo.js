@@ -5,7 +5,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
 
-const VERSION = 'demo-5';
+const VERSION = 'demo-6';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
 
 function guardar(clave, valor) { try { valor == null ? localStorage.removeItem(clave) : localStorage.setItem(clave, valor); } catch { /* sin almacenamiento */ } }
@@ -95,13 +95,9 @@ async function sembrar(rpc, comoUsuario) {
   const laura = (await rpc('bpos_estado')).cuentas.find((c) => c.nombre === 'Laura Gómez');
   await rpc('bpos_dividir_item', { p_item: lineaCancha.id, p_partes: [{ cuenta_id: laura.id, monto: 70000 }, { nombre: 'Pedro Ruiz', monto: 70000 }] });
   await cliente({ nombre: 'Mesa de los martes', items: [['BAR-002', 8], ['CAF-011', 6]] });
-  // Historial de cancelaciones: una pre-cuenta cancelada sin pagar y un producto quitado con motivo.
+  // Historial de cancelaciones: una pre-cuenta cancelada sin pagar.
   const mesa3 = await cliente({ nombre: 'Mesa 3', items: [['BAR-001', 2], ['CAF-010', 1]] });
   await rpc('bpos_anular_cuenta', { p_cuenta: mesa3.id, p_motivo: 'Los clientes se fueron antes de que les sirvieran' });
-  await comoUsuario(admin.id);
-  const lauraCuenta = (await rpc('bpos_estado')).cuentas.find((c) => c.nombre === 'Laura Gómez');
-  const linea = lauraCuenta.items.find((i) => Number(i.cantidad) > 1 && i.importe_manual == null);
-  if (linea) await rpc('bpos_cantidad_item', { p_item: linea.id, p_cantidad: Number(linea.cantidad) - 1, p_motivo: 'Se derramó una al servirla' });
 }
 
 export async function crearBackendDemo(onProgreso = () => {}) {

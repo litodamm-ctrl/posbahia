@@ -1,6 +1,6 @@
 import { pesos, fechaLarga, metodoNombre, num, hora } from '../lib/format.js';
 
-const TIPO_TICKET = { precuenta: 'Pre-cuenta cancelada', producto: 'Producto quitado', comprobante: 'Comprobante anulado' };
+const TIPO_TICKET = { precuenta: 'Pre-cuenta cancelada', comprobante: 'Comprobante anulado' };
 import { impuestosIncluidos } from '../lib/totales.js';
 
 const R = ({ a, b, className }) => {

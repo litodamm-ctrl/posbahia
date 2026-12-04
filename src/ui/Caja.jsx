@@ -83,7 +83,7 @@ export default function Caja() {
             <div className="tarjeta"><span>Propinas</span><b>{pesos(res.propinas)}</b></div>
             <div className="tarjeta"><span>Cuentas abiertas</span><b>{estado.cuentas.length}</b><span className="peq">pasan a la siguiente caja</span></div>
             <div className="tarjeta"><span>Cancelado sin pagar</span><b>{pesos(totalCancelado(res))}</b>
-              <span className="peq">{res.cancelaciones_resumen.precuenta.n} pre-cuentas · {res.cancelaciones_resumen.producto.n} productos</span></div>
+              <span className="peq">{res.cancelaciones_resumen.precuenta.n} pre-cuenta{res.cancelaciones_resumen.precuenta.n === 1 ? '' : 's'} cancelada{res.cancelaciones_resumen.precuenta.n === 1 ? '' : 's'}</span></div>
           </div>
           <PorMetodo res={res} />
           <Cancelaciones lista={res.cancelaciones} />
@@ -174,12 +174,12 @@ export default function Caja() {
   );
 }
 
-export const TIPO_CANCEL = { precuenta: 'Pre-cuenta cancelada', producto: 'Producto quitado', comprobante: 'Comprobante anulado' };
-export const TIPO_PLURAL = { precuenta: 'Pre-cuentas canceladas sin pagar', producto: 'Productos quitados', comprobante: 'Comprobantes anulados' };
+export const TIPO_CANCEL = { precuenta: 'Pre-cuenta cancelada', comprobante: 'Comprobante anulado' };
+export const TIPO_PLURAL = { precuenta: 'Pre-cuentas canceladas sin pagar', comprobante: 'Comprobantes anulados' };
 const totalCancelado = (r) => (r?.cancelaciones || []).filter((x) => x.tipo !== 'comprobante').reduce((a, x) => a + Number(x.valor), 0);
 const detalleItems = (items) => (items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ');
 
-/** Trazabilidad de la caja: lo que salió de las pre-cuentas sin pagarse, con quién, cuándo y por qué. */
+/** Trazabilidad de la caja: pre-cuentas canceladas sin pagar y comprobantes anulados, con quién, cuándo y por qué. */
 function Cancelaciones({ lista }) {
   if (!lista?.length) return null;
   return (
@@ -190,7 +190,7 @@ function Cancelaciones({ lista }) {
         <tbody>{lista.map((x, i) => (
           <tr key={i}>
             <td data-l="Hora">{hora(x.creado_en)}</td>
-            <td data-l="Qué"><span className={`etiqueta ${x.tipo === 'producto' ? 'ambar' : 'roja'}`}>{TIPO_CANCEL[x.tipo]}</span></td>
+            <td data-l="Qué"><span className="etiqueta roja">{TIPO_CANCEL[x.tipo]}</span></td>
             <td data-l="Cuenta">{x.cuenta}</td>
             <td data-l="Detalle" className="peq">{detalleItems(x.items) || 'Vacía'}{x.abonos > 0 ? ` · abonos devueltos ${pesos(x.abonos)}` : ''}</td>
             <td data-l="Por">{x.por}</td>
@@ -334,7 +334,7 @@ function Arqueo({ res, abiertas, onCerrar, onCerrada }) {
           </tbody></table>
           <h3>Cancelaciones de la caja</h3>
           <table><tbody>
-            {['precuenta', 'producto', 'comprobante'].map((t) => (
+            {['precuenta', 'comprobante'].map((t) => (
               <tr key={t}><td>{TIPO_PLURAL[t]} <span className="peq suave">({res.cancelaciones_resumen[t].n})</span></td>
                 <td className="n">{pesos(res.cancelaciones_resumen[t].valor)}</td></tr>
             ))}

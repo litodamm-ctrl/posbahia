@@ -216,9 +216,9 @@ end $$;
 create index if not exists bpos_cuentas_fe_pendientes on public.bpos_cuentas (cerrada_en) where fe_estado in ('pendiente', 'enviando', 'error', 'rechazada');
 alter table public.bpos_productos add column if not exists codigo_siigo text;
 
--- v5: historial de cancelaciones. Cada pre-cuenta cancelada sin pagar, cada producto quitado de una
--- pre-cuenta y cada comprobante anulado queda aquí con lo que tenía, el valor, quién, cuándo, el motivo
--- y la caja en la que salió. No hay función para borrar ni editar estos registros.
+-- v5: historial de cancelaciones. Cada pre-cuenta cancelada sin pagar y cada comprobante anulado queda
+-- aquí con lo que tenía, el valor, quién, cuándo, el motivo y la caja en la que salió. No hay función
+-- para borrar ni editar estos registros. (Quitar productos de una pre-cuenta no se registra.)
 create table if not exists public.bpos_cancelaciones (
   id uuid primary key default gen_random_uuid(),
   creado_en timestamptz not null default now(),
@@ -261,11 +261,13 @@ create unique index if not exists bpos_clientes_telefono on public.bpos_clientes
 create index if not exists bpos_clientes_email on public.bpos_clientes (lower(email)) where email is not null;
 alter table public.bpos_cuentas add column if not exists cliente_id uuid references public.bpos_clientes(id) on delete set null;
 create index if not exists bpos_cuentas_cliente on public.bpos_cuentas (cliente_id) where cliente_id is not null;
--- Cuánto agregó a una línea el último usuario en los últimos 2 minutos: corregirlo no pide motivo.
+-- Quitar productos de una pre-cuenta no deja rastro (se borra la línea): ya no se lleva la cuenta
+-- de lo agregado en los últimos minutos.
+drop function if exists public.bpos__correccion_libre(public.bpos_items, uuid);
 alter table public.bpos_items
-  add column if not exists tocado_en timestamptz,
-  add column if not exists tocado_por uuid,
-  add column if not exists tocado_cant numeric(14,4);
+  drop column if exists tocado_en,
+  drop column if exists tocado_por,
+  drop column if exists tocado_cant;
 
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
@@ -396,14 +398,6 @@ returns void language sql security definer set search_path = public, pg_temp as 
           coalesce(p_items, '[]'::jsonb))
 $$;
 
--- Cantidad que el mismo usuario agregó a la línea en los últimos 2 minutos: quitarla es corregir
--- un toque equivocado y no pide motivo. Lo demás pide motivo y va al historial de cancelaciones.
-create or replace function public.bpos__correccion_libre(i public.bpos_items, p_uid uuid)
-returns numeric language sql stable set search_path = public, pg_temp as $$
-  select case when i.tocado_por = p_uid and i.tocado_en > now() - interval '2 minutes'
-              then coalesce(i.tocado_cant, 0) else 0 end
-$$;
-
 create or replace function public.bpos__cuenta_json(p_cuenta uuid)
 returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
   select jsonb_build_object(
@@ -493,7 +487,7 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'cuentas_anuladas', (select count(*) from public.bpos_cuentas a
                           where a.estado = 'anulada' and a.anulada_en >= t.abierto_en
                             and a.anulada_en <= coalesce(t.cerrado_en, now())),
-    -- Trazabilidad: pre-cuentas canceladas sin pagar, productos quitados y comprobantes anulados en esta caja.
+    -- Trazabilidad: pre-cuentas canceladas sin pagar y comprobantes anulados en esta caja.
     'cancelaciones', coalesce((select jsonb_agg(jsonb_build_object(
                                    'tipo', x.tipo, 'creado_en', x.creado_en, 'cuenta', x.cuenta_nombre, 'abierta_en', x.abierta_en,
                                    'valor', x.valor, 'abonos', x.abonos, 'motivo', x.motivo, 'por', u.nombre, 'items', x.items)
@@ -503,8 +497,6 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'cancelaciones_resumen', (select jsonb_build_object(
                                  'precuenta', jsonb_build_object('n', count(*) filter (where tipo = 'precuenta'),
                                                                  'valor', coalesce(sum(valor) filter (where tipo = 'precuenta'), 0)),
-                                 'producto', jsonb_build_object('n', count(*) filter (where tipo = 'producto'),
-                                                                'valor', coalesce(sum(valor) filter (where tipo = 'producto'), 0)),
                                  'comprobante', jsonb_build_object('n', count(*) filter (where tipo = 'comprobante'),
                                                                    'valor', coalesce(sum(valor) filter (where tipo = 'comprobante'), 0)))
                                 from public.bpos_cancelaciones where turno_id = p_turno),
@@ -681,32 +673,22 @@ begin
      order by creado_en limit 1;
   end if;
   if v_item is not null then
-    update public.bpos_items
-       set cantidad = cantidad + p_cantidad,
-           tocado_cant = case when tocado_por = v_uid and tocado_en > now() - interval '2 minutes'
-                              then coalesce(tocado_cant, 0) + p_cantidad else p_cantidad end,
-           tocado_en = now(), tocado_por = v_uid
-     where id = v_item;
+    update public.bpos_items set cantidad = cantidad + p_cantidad where id = v_item;
   else
-    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por,
-                                   tocado_en, tocado_por, tocado_cant)
-    values (c.id, p.id, left(v_nombre, 120), v_precio, p_cantidad, p.impuesto, p.impuesto_pct, v_nota, v_uid,
-            now(), v_uid, p_cantidad);
+    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por)
+    values (c.id, p.id, left(v_nombre, 120), v_precio, p_cantidad, p.impuesto, p.impuesto_pct, v_nota, v_uid);
   end if;
   return public.bpos__cuenta_json(c.id);
 end $$;
 
-drop function if exists public.bpos_cantidad_item(uuid, numeric);
--- Bajar la cantidad es quitar producto de la pre-cuenta: pide motivo y va al historial,
--- salvo que se corrija lo que el mismo usuario agregó en los últimos 2 minutos.
-create or replace function public.bpos_cantidad_item(p_item uuid, p_cantidad numeric, p_motivo text default null)
+drop function if exists public.bpos_cantidad_item(uuid, numeric, text);
+-- Cambiar la cantidad de una línea de la pre-cuenta. Bajarla no pide motivo ni deja rastro.
+create or replace function public.bpos_cantidad_item(p_item uuid, p_cantidad numeric)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
   i public.bpos_items;
   c public.bpos_cuentas;
-  v_quita numeric;
-  v_libre numeric;
 begin
   select * into i from public.bpos_items where id = p_item and not anulado;
   if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
@@ -715,28 +697,6 @@ begin
     raise exception 'Esta línea tiene un valor modificado o compartido: para cambiar la cantidad, quítala y agrégala de nuevo.';
   end if;
   if p_cantidad is null or p_cantidad <= 0 or p_cantidad > 1000 then raise exception 'Cantidad inválida.'; end if;
-  if p_cantidad < i.cantidad then
-    v_quita := i.cantidad - p_cantidad;
-    v_libre := public.bpos__correccion_libre(i, v_uid);
-    if v_quita <= v_libre then
-      update public.bpos_items set tocado_cant = tocado_cant - v_quita where id = i.id;
-    else
-      if length(btrim(coalesce(p_motivo, ''))) < 5 then
-        raise exception 'Escribe el motivo para quitar % (queda en el historial y en el cierre de caja).', i.nombre;
-      end if;
-      perform public.bpos__cancelar('producto', c, v_uid, p_motivo, round(i.precio * v_quita)::bigint, 0,
-        jsonb_build_array(jsonb_build_object('nombre', i.nombre, 'cantidad', v_quita, 'importe', round(i.precio * v_quita)::bigint)));
-    end if;
-    perform public.bpos__aud(v_uid, 'reducir_item', c.id,
-      jsonb_build_object('item', i.nombre, 'de', i.cantidad, 'a', p_cantidad, 'precio', i.precio,
-                         'motivo', nullif(btrim(coalesce(p_motivo, '')), ''), 'correccion', v_quita <= v_libre));
-  elsif p_cantidad > i.cantidad then
-    update public.bpos_items
-       set tocado_cant = case when tocado_por = v_uid and tocado_en > now() - interval '2 minutes'
-                              then coalesce(tocado_cant, 0) + (p_cantidad - i.cantidad) else p_cantidad - i.cantidad end,
-           tocado_en = now(), tocado_por = v_uid
-     where id = i.id;
-  end if;
   update public.bpos_items set cantidad = p_cantidad where id = i.id;
   if (select saldo from public.bpos__totales(c.id)) < 0 then
     raise exception 'Esta cuenta ya tiene pagos por más de lo que quedaría. Quita primero un pago.';
@@ -744,35 +704,20 @@ begin
   return public.bpos__cuenta_json(c.id);
 end $$;
 
--- Quitar una línea de la pre-cuenta pide motivo y queda en el historial de cancelaciones,
--- salvo que el mismo usuario la haya agregado en los últimos 2 minutos (toque equivocado).
-create or replace function public.bpos_quitar_item(p_item uuid, p_motivo text default null)
+drop function if exists public.bpos_quitar_item(uuid, text);
+-- Quitar una línea de la pre-cuenta: se borra, sin motivo y sin dejar rastro.
+-- (Cancelar la pre-cuenta completa sí pide motivo y queda en el historial.)
+create or replace function public.bpos_quitar_item(p_item uuid)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
   i public.bpos_items;
   c public.bpos_cuentas;
-  v_importe bigint;
-  v_corr boolean;
 begin
   select * into i from public.bpos_items where id = p_item and not anulado;
   if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
   c := public.bpos__cuenta_abierta(i.cuenta_id);
-  v_importe := coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint;
-  v_corr := i.importe_manual is null and i.cantidad <= public.bpos__correccion_libre(i, v_uid);
-  if not v_corr and length(btrim(coalesce(p_motivo, ''))) < 5 then
-    raise exception 'Escribe el motivo para quitar % (queda en el historial y en el cierre de caja).', i.nombre;
-  end if;
-  update public.bpos_items
-     set anulado = true, anulado_por = v_uid, anulado_en = now(),
-         anulado_motivo = coalesce(nullif(btrim(coalesce(p_motivo, '')), ''), 'Corrección al digitar')
-   where id = i.id;
-  if not v_corr then
-    perform public.bpos__cancelar('producto', c, v_uid, p_motivo, v_importe, 0,
-      jsonb_build_array(jsonb_build_object('nombre', i.nombre, 'cantidad', i.cantidad, 'importe', v_importe)));
-  end if;
-  perform public.bpos__aud(v_uid, 'quitar_item', c.id,
-    jsonb_build_object('item', i.nombre, 'cantidad', i.cantidad, 'precio', i.precio, 'motivo', p_motivo, 'correccion', v_corr));
+  delete from public.bpos_items where id = i.id;
   if (select saldo from public.bpos__totales(c.id)) < 0 then
     raise exception 'Esta cuenta ya tiene pagos por más de lo que quedaría. Quita primero un pago.';
   end if;
@@ -1363,8 +1308,6 @@ begin
     'cancelaciones', (select jsonb_build_object(
                          'precuenta', jsonb_build_object('n', count(*) filter (where tipo = 'precuenta'),
                                                          'valor', coalesce(sum(valor) filter (where tipo = 'precuenta'), 0)),
-                         'producto', jsonb_build_object('n', count(*) filter (where tipo = 'producto'),
-                                                        'valor', coalesce(sum(valor) filter (where tipo = 'producto'), 0)),
                          'comprobante', jsonb_build_object('n', count(*) filter (where tipo = 'comprobante'),
                                                            'valor', coalesce(sum(valor) filter (where tipo = 'comprobante'), 0)))
                         from public.bpos_cancelaciones x
@@ -1667,7 +1610,7 @@ end $$;
 -- ---------------------------------------------------------------------
 -- Historial de cancelaciones (administrador)
 -- ---------------------------------------------------------------------
--- Pre-cuentas canceladas sin pagar, productos quitados y comprobantes anulados, de una caja o de un rango de jornadas.
+-- Pre-cuentas canceladas sin pagar y comprobantes anulados, de una caja o de un rango de jornadas.
 create or replace function public.bpos_cancelaciones(p_desde date default null, p_hasta date default null, p_turno uuid default null)
 returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare v_uid uuid := public.bpos__exigir(true);

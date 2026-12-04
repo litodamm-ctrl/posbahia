@@ -113,7 +113,7 @@ test('mover ítems a otra cuenta y dividir una línea', async () => {
   await rpc('bpos_abrir_turno', { p_base: 0 });
   await rpc('bpos_pagar', { p_cuenta: a.id, p_metodo: 'nequi', p_monto: 29000 });
   await rechaza(rpc('bpos_mover_items', { p_origen: a.id, p_items: [{ id: lineaCerveza.id }], p_destino: r.destino.id }), /ya tiene pagos/);
-  await rechaza(rpc('bpos_quitar_item', { p_item: lineaCerveza.id, p_motivo: 'error' }), /ya tiene pagos/);
+  await rechaza(rpc('bpos_quitar_item', { p_item: lineaCerveza.id }), /ya tiene pagos/);
 
   const estado = await rpc('bpos_estado');
   assert.equal(estado.cuentas.length, 2);
@@ -533,50 +533,33 @@ test('cancelar una pre-cuenta sin pagar pide motivo, guarda lo que tenía y sale
   assert.deepEqual(rep.cancelaciones.precuenta, { n: 1, valor: c.total });
 });
 
-test('quitar productos de una pre-cuenta pide motivo, salvo corregir un toque de hace menos de 2 minutos', async () => {
+test('quitar productos o bajar cantidades de una pre-cuenta no pide motivo ni deja rastro', async () => {
   const { db, rpc, comoUsuario } = await nuevaBase();
   await comoUsuario(CAJERO.id);
   await rpc('bpos_abrir_turno', { p_base: 0 });
-  let c = await cuentaCon(rpc, 'Pedro', [['BAR-001', 1]]);
-  const cat = await rpc('bpos_catalogo');
-  const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
+  let c = await cuentaCon(rpc, 'Pedro', [['BAR-001', 5], ['CAF-002', 1]]);
+  const antes = (await db.query('select count(*)::int as n from public.bpos_auditoria')).rows[0].n;
 
-  // Toque equivocado: se quita de una sin motivo y no va al historial
-  c = await rpc('bpos_quitar_item', { p_item: c.items[0].id });
-  assert.equal(c.items.length, 0);
-  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
-  c = await rpc('bpos_cantidad_item', { p_item: c.items[0].id, p_cantidad: 1 });
-  assert.equal(Number(c.items[0].cantidad), 1);
-  assert.equal((await rpc('bpos_turno_resumen')).cancelaciones.length, 0);
-
-  // Lo que se agregó hace rato sí pide motivo
-  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 4 }); // 5 en total
-  await db.query(`update public.bpos_items set tocado_en = now() - interval '10 minutes'`);
-  const linea = c.items[0].id;
-  await rechaza(rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4 }), /motivo para quitar/);
-  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4, p_motivo: 'Se derramó una' });
-
-  // Sumar uno y quitar dos: solo el recién agregado sale sin motivo
-  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 5 });
-  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4 });
-  await rechaza(rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 3 }), /motivo para quitar/);
-
-  // Otro usuario no puede "corregir" lo que agregó el cajero
-  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cat.productos.find((p) => p.codigo === 'CAF-002').id });
+  c = await rpc('bpos_cantidad_item', { p_item: c.items[0].id, p_cantidad: 2 });
+  assert.equal(Number(c.items[0].cantidad), 2);
   await comoUsuario(ADMIN.id);
-  await rechaza(rpc('bpos_quitar_item', { p_item: c.items.at(-1).id }), /motivo para quitar/);
-  c = await rpc('bpos_quitar_item', { p_item: c.items.at(-1).id, p_motivo: 'Lo pidió otra mesa' });
-  await comoUsuario(CAJERO.id);
-  await rechaza(rpc('bpos_quitar_item', { p_item: linea, p_motivo: 'no' }), /motivo para quitar/);
-  c = await rpc('bpos_quitar_item', { p_item: linea, p_motivo: 'Cerveza caliente, la devolvió' });
+  c = await rpc('bpos_quitar_item', { p_item: c.items[1].id });
+  assert.equal(c.items.length, 1);
+  await rechaza(rpc('bpos_quitar_item', { p_item: c.items[0].id, p_motivo: 'x' }), /Parámetro desconocido/);
 
   const r = await rpc('bpos_turno_resumen');
-  assert.deepEqual(r.cancelaciones.map((x) => [x.tipo, x.valor, x.motivo, x.por]), [
-    ['producto', 8000, 'Se derramó una', 'Caja bar'],
-    ['producto', cat.productos.find((p) => p.codigo === 'CAF-002').precio, 'Lo pidió otra mesa', 'David'],
-    ['producto', 4 * 8000, 'Cerveza caliente, la devolvió', 'Caja bar'],
-  ]);
-  assert.equal(r.cancelaciones_resumen.producto.n, 3);
+  assert.equal(r.cancelaciones.length, 0, 'no va al historial ni al cierre');
+  const lineas = (await db.query(`select count(*)::int as n from public.bpos_items where cuenta_id = $1`, [c.id])).rows[0].n;
+  assert.equal(lineas, 1, 'la línea quitada se borra');
+  const aud = (await db.query(`select count(*)::int as n from public.bpos_auditoria where accion in ('quitar_item', 'reducir_item')`)).rows[0].n;
+  assert.equal(aud, 0);
+  assert.equal((await db.query('select count(*)::int as n from public.bpos_auditoria')).rows[0].n, antes);
+
+  // Cancelar la pre-cuenta completa sí queda en el historial, con lo que tenía en ese momento
+  await rpc('bpos_anular_cuenta', { p_cuenta: c.id, p_motivo: 'El cliente se fue sin pagar nada' });
+  const x = (await rpc('bpos_turno_resumen')).cancelaciones;
+  assert.equal(x.length, 1);
+  assert.equal(x[0].valor, 16000);
 });
 
 test('lo que se cancela con la caja cerrada entra en el cierre de la siguiente caja', async () => {

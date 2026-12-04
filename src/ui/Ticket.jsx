@@ -1,4 +1,6 @@
-import { pesos, fechaLarga, metodoNombre, num } from '../lib/format.js';
+import { pesos, fechaLarga, metodoNombre, num, hora } from '../lib/format.js';
+
+const TIPO_TICKET = { precuenta: 'Pre-cuenta cancelada', producto: 'Producto quitado', comprobante: 'Comprobante anulado' };
 import { impuestosIncluidos } from '../lib/totales.js';
 
 const R = ({ a, b, className }) => {
@@ -152,6 +154,19 @@ export function TicketCierre({ r, negocio, papel }) {
         <R className="g" a="Efectivo a retirar" b={pesos((r.efectivo_contado ?? 0) - r.base_siguiente)} />
       </>}
       {(r.movimientos || []).length > 0 && <><hr /><div>Movimientos</div>{r.movimientos.map((m, i) => <R key={i} a={`  ${m.tipo === 'entrada' ? '+' : '-'} ${m.motivo}`} b={pesos(m.monto)} />)}</>}
+      {(r.cancelaciones || []).length > 0 && <>
+        <hr />
+        <div>Cancelaciones sin pagar y anulaciones</div>
+        {r.cancelaciones.map((x, i) => (
+          <div className="it" key={i}>
+            <R a={`${hora(x.creado_en)} ${TIPO_TICKET[x.tipo]}`} b={pesos(x.valor)} />
+            <div className="nota">{x.cuenta}{(x.items || []).length ? `: ${x.items.map((it) => `${num(it.cantidad)} ${it.nombre}`).join(', ')}` : ' (vacía)'}</div>
+            {x.abonos > 0 && <div className="nota">Abonos devueltos {pesos(x.abonos)}</div>}
+            <div className="nota">Motivo: {x.motivo} · {x.por}</div>
+          </div>
+        ))}
+        <R className="g" a="Cancelado sin pagar" b={pesos(r.cancelaciones.filter((x) => x.tipo !== 'comprobante').reduce((a, x) => a + Number(x.valor), 0))} />
+      </>}
       {r.notas && <><hr /><div>Notas: {r.notas}</div></>}
       <hr />
       <div className="c">Firma: ______________________</div>

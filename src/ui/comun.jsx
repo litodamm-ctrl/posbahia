@@ -60,21 +60,40 @@ export function Seg({ opciones, valor, onCambio, etiqueta }) {
   );
 }
 
-/** Pide un texto (motivo) antes de una acción. */
-export function PedirTexto({ titulo, mensaje, etiqueta = 'Motivo', boton = 'Confirmar', peligro, obligatorio = true, onAceptar, onCerrar }) {
+/**
+ * Pide un texto (motivo) antes de una acción.
+ * minimo: letras mínimas; sugerencias: motivos de un toque; multilinea: caja de texto grande;
+ * children: lo que se muestra antes del campo (por ejemplo, lo que se va a cancelar).
+ */
+export function PedirTexto({
+  titulo, mensaje, etiqueta = 'Motivo', boton = 'Confirmar', peligro, obligatorio = true, minimo = 3,
+  sugerencias, multilinea = false, placeholder, children, onAceptar, onCerrar,
+}) {
   const [t, setT] = useState('');
   const [ocupado, setOcupado] = useState(false);
-  const ok = !obligatorio || t.trim().length >= 3;
+  const largo = t.trim().length;
+  const ok = !obligatorio || largo >= minimo;
   const enviar = async () => { if (!ok) return; setOcupado(true); try { await onAceptar(t.trim()); onCerrar(); } catch { setOcupado(false); } };
   return (
     <Modal titulo={titulo} onCerrar={onCerrar} pie={<>
-      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn" onClick={onCerrar}>Volver</button>
       <button className={`btn ${peligro ? 'peligro' : 'primario'}`} disabled={!ok || ocupado} onClick={enviar}>{boton}</button>
     </>}>
       {mensaje && <p style={{ margin: 0 }}>{mensaje}</p>}
+      {children}
+      {sugerencias?.length > 0 && (
+        <div className="seg" role="group" aria-label="Motivos frecuentes">
+          {sugerencias.map((x) => <button type="button" key={x} aria-pressed={t === x} onClick={() => setT(x)}>{x}</button>)}
+        </div>
+      )}
       <Campo etiqueta={etiqueta}>
-        <input value={t} onChange={(e) => setT(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && enviar()} maxLength={200} />
+        {multilinea
+          ? <textarea value={t} onChange={(e) => setT(e.target.value)} maxLength={300} rows={3} placeholder={placeholder} />
+          : <input value={t} onChange={(e) => setT(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && enviar()} maxLength={200} placeholder={placeholder} />}
       </Campo>
+      {obligatorio && minimo > 3 && largo < minimo && (
+        <div className="peq suave">{largo === 0 ? `Escribe el motivo (mínimo ${minimo} letras).` : `Faltan ${minimo - largo} letras.`}</div>
+      )}
     </Modal>
   );
 }

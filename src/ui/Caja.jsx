@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg, PedirTexto } from './comun.jsx';
-import { pesos, fechaHora, hora, metodoNombre, duracion, minutosDesde } from '../lib/format.js';
+import { pesos, num, fechaHora, hora, metodoNombre, duracion, minutosDesde } from '../lib/format.js';
 
 const DENOMINACIONES = [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50];
 
@@ -82,8 +82,11 @@ export default function Caja() {
             <div className="tarjeta"><span>Total recibido</span><b>{pesos(res.total_pagos)}</b><span className="peq">{res.cuentas_cerradas} cuentas cerradas</span></div>
             <div className="tarjeta"><span>Propinas</span><b>{pesos(res.propinas)}</b></div>
             <div className="tarjeta"><span>Cuentas abiertas</span><b>{estado.cuentas.length}</b><span className="peq">pasan a la siguiente caja</span></div>
+            <div className="tarjeta"><span>Cancelado sin pagar</span><b>{pesos(totalCancelado(res))}</b>
+              <span className="peq">{res.cancelaciones_resumen.precuenta.n} pre-cuentas · {res.cancelaciones_resumen.producto.n} productos</span></div>
           </div>
           <PorMetodo res={res} />
+          <Cancelaciones lista={res.cancelaciones} />
           {res.movimientos.length > 0 && (
             <div>
               <h3 style={{ marginBottom: 8 }}>Movimientos de efectivo</h3>
@@ -162,11 +165,40 @@ export default function Caja() {
           onAceptar={async (t) => { await llamar('bpos_ref_factura', { p_cuenta: modal.c.id, p_ref: t }); await cargar(); }} />
       )}
       {modal?.tipo === 'anular' && (
-        <PedirTexto titulo={`Anular comprobante ${modal.c.numero}`} peligro boton="Anular"
+        <PedirTexto titulo={`Anular comprobante ${modal.c.numero}`} peligro boton="Anular" minimo={10} multilinea
           mensaje="Se devuelve el inventario y los pagos salen de esta caja. Si ya tiene factura electrónica, haz la nota crédito en Siigo."
           onCerrar={() => setModal(null)}
           onAceptar={async (m) => { ponerCuenta(await llamar('bpos_anular_cuenta', { p_cuenta: modal.c.id, p_motivo: m })); avisar('Comprobante anulado'); await cargar(); }} />
       )}
+    </div>
+  );
+}
+
+export const TIPO_CANCEL = { precuenta: 'Pre-cuenta cancelada', producto: 'Producto quitado', comprobante: 'Comprobante anulado' };
+export const TIPO_PLURAL = { precuenta: 'Pre-cuentas canceladas sin pagar', producto: 'Productos quitados', comprobante: 'Comprobantes anulados' };
+const totalCancelado = (r) => (r?.cancelaciones || []).filter((x) => x.tipo !== 'comprobante').reduce((a, x) => a + Number(x.valor), 0);
+const detalleItems = (items) => (items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ');
+
+/** Trazabilidad de la caja: lo que salió de las pre-cuentas sin pagarse, con quién, cuándo y por qué. */
+function Cancelaciones({ lista }) {
+  if (!lista?.length) return null;
+  return (
+    <div>
+      <h3 style={{ marginBottom: 8 }}>Cancelaciones en esta caja <span className="peq suave">· salen en el cierre</span></h3>
+      <div className="tabla-wrap"><table className="apilar">
+        <thead><tr><th>Hora</th><th>Qué</th><th>Cuenta</th><th>Detalle</th><th>Por</th><th>Motivo</th><th className="n">Valor</th></tr></thead>
+        <tbody>{lista.map((x, i) => (
+          <tr key={i}>
+            <td data-l="Hora">{hora(x.creado_en)}</td>
+            <td data-l="Qué"><span className={`etiqueta ${x.tipo === 'producto' ? 'ambar' : 'roja'}`}>{TIPO_CANCEL[x.tipo]}</span></td>
+            <td data-l="Cuenta">{x.cuenta}</td>
+            <td data-l="Detalle" className="peq">{detalleItems(x.items) || 'Vacía'}{x.abonos > 0 ? ` · abonos devueltos ${pesos(x.abonos)}` : ''}</td>
+            <td data-l="Por">{x.por}</td>
+            <td data-l="Motivo" className="cancel-motivo">{x.motivo}</td>
+            <td className="n" data-l="Valor">{pesos(x.valor)}</td>
+          </tr>
+        ))}</tbody>
+      </table></div>
     </div>
   );
 }
@@ -300,6 +332,14 @@ function Arqueo({ res, abiertas, onCerrar, onCerrada }) {
             <tr><td><b>Efectivo en caja</b></td><td className="n"><b>{pesos(res.efectivo_esperado)}</b></td></tr>
             {res.propinas > 0 && <tr><td className="suave">Incluye propinas</td><td className="n">{pesos(res.propinas)}</td></tr>}
           </tbody></table>
+          <h3>Cancelaciones de la caja</h3>
+          <table><tbody>
+            {['precuenta', 'producto', 'comprobante'].map((t) => (
+              <tr key={t}><td>{TIPO_PLURAL[t]} <span className="peq suave">({res.cancelaciones_resumen[t].n})</span></td>
+                <td className="n">{pesos(res.cancelaciones_resumen[t].valor)}</td></tr>
+            ))}
+          </tbody></table>
+          {res.cancelaciones.length > 0 && <div className="peq suave">El detalle con motivos sale impreso en el cierre.</div>}
           <div className={`resultado ${dif == null ? '' : dif < 0 ? 'falta' : dif > 0 ? 'sobra' : 'cuadra'}`}>
             <span>{dif == null ? 'Cuenta el efectivo' : dif === 0 ? 'Cuadra exacto' : dif < 0 ? 'Falta' : 'Sobra'}</span>
             <b className="num">{dif == null ? '—' : pesos(Math.abs(dif))}</b>

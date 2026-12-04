@@ -7,11 +7,13 @@ import Venta from './ui/Venta.jsx';
 import Caja from './ui/Caja.jsx';
 import Inventario from './ui/Inventario.jsx';
 import Reportes from './ui/Reportes.jsx';
+import Clientes from './ui/Clientes.jsx';
 import Ajustes from './ui/Ajustes.jsx';
 
 const VISTAS = [
   { id: 'venta', texto: 'Venta' },
   { id: 'caja', texto: 'Caja' },
+  { id: 'clientes', texto: 'Clientes' },
   { id: 'inventario', texto: 'Inventario' },
   { id: 'reportes', texto: 'Reportes', admin: true },
   { id: 'ajustes', texto: 'Ajustes', admin: true },
@@ -255,6 +257,7 @@ function Pos({ backend, onSalir }) {
         <main className="contenido">
           {actual === 'venta' && <Venta />}
           {actual === 'caja' && <Caja />}
+          {actual === 'clientes' && <Clientes />}
           {actual === 'inventario' && <Inventario />}
           {actual === 'reportes' && <Reportes />}
           {actual === 'ajustes' && <Ajustes />}

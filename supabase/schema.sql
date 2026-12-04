@@ -216,6 +216,57 @@ end $$;
 create index if not exists bpos_cuentas_fe_pendientes on public.bpos_cuentas (cerrada_en) where fe_estado in ('pendiente', 'enviando', 'error', 'rechazada');
 alter table public.bpos_productos add column if not exists codigo_siigo text;
 
+-- v5: historial de cancelaciones. Cada pre-cuenta cancelada sin pagar, cada producto quitado de una
+-- pre-cuenta y cada comprobante anulado queda aquí con lo que tenía, el valor, quién, cuándo, el motivo
+-- y la caja en la que salió. No hay función para borrar ni editar estos registros.
+create table if not exists public.bpos_cancelaciones (
+  id uuid primary key default gen_random_uuid(),
+  creado_en timestamptz not null default now(),
+  tipo text not null check (tipo in ('precuenta', 'producto', 'comprobante')),
+  cuenta_id uuid not null references public.bpos_cuentas(id),
+  cuenta_nombre text not null,
+  abierta_en timestamptz,
+  turno_id uuid references public.bpos_turnos(id),
+  usuario_id uuid references public.bpos_usuarios(user_id),
+  motivo text not null,
+  valor bigint not null default 0,
+  abonos bigint not null default 0,
+  items jsonb not null default '[]'::jsonb
+);
+create index if not exists bpos_cancelaciones_turno on public.bpos_cancelaciones (turno_id, creado_en);
+create index if not exists bpos_cancelaciones_fecha on public.bpos_cancelaciones (creado_en desc);
+
+-- v5: base de clientes. Se llena desde el Padel Manager (directorio y reservas pagadas, tabla kv del
+-- mismo proyecto) y con los datos que se toman al facturar en el POS.
+create table if not exists public.bpos_clientes (
+  id uuid primary key default gen_random_uuid(),
+  nombre text not null,
+  apellido text,
+  documento text,
+  fecha_nacimiento date,
+  telefono text,
+  email text,
+  notas text,
+  origen text not null default 'pos' check (origen in ('pos', 'padel_manager', 'reserva')),
+  pm_reservas int not null default 0,
+  pm_facturado bigint not null default 0,
+  pm_ultima date,
+  pm_actualizado timestamptz,
+  creado_por uuid references public.bpos_usuarios(user_id),
+  creado_en timestamptz not null default now(),
+  actualizado_en timestamptz not null default now()
+);
+create unique index if not exists bpos_clientes_documento on public.bpos_clientes (documento) where documento is not null;
+create unique index if not exists bpos_clientes_telefono on public.bpos_clientes (telefono) where telefono is not null;
+create index if not exists bpos_clientes_email on public.bpos_clientes (lower(email)) where email is not null;
+alter table public.bpos_cuentas add column if not exists cliente_id uuid references public.bpos_clientes(id) on delete set null;
+create index if not exists bpos_cuentas_cliente on public.bpos_cuentas (cliente_id) where cliente_id is not null;
+-- Cuánto agregó a una línea el último usuario en los últimos 2 minutos: corregirlo no pide motivo.
+alter table public.bpos_items
+  add column if not exists tocado_en timestamptz,
+  add column if not exists tocado_por uuid,
+  add column if not exists tocado_cant numeric(14,4);
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -225,7 +276,7 @@ declare t text;
 begin
   foreach t in array array['bpos_usuarios','bpos_config','bpos_categorias','bpos_productos','bpos_mesas',
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
-                           'bpos_mov_stock','bpos_auditoria'] loop
+                           'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -283,11 +334,82 @@ language sql stable security definer set search_path = public, pg_temp as $$
    where c.id = p_cuenta
 $$;
 
+-- Teléfono solo con dígitos; un celular colombiano de 10 dígitos queda con el 57 adelante.
+create or replace function public.bpos__tel(p text)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select case when length(d) < 7 or length(d) > 15 then null
+              when length(d) = 10 and left(d, 1) = '3' then '57' || d
+              else d end
+    from (select regexp_replace(coalesce(p, ''), '\D', '', 'g') as d) s
+$$;
+
+-- Cédula o NIT sin puntos ni espacios (el guion del dígito de verificación se conserva).
+create or replace function public.bpos__doc(p text)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select nullif(upper(regexp_replace(coalesce(p, ''), '[\s.]', '', 'g')), '')
+$$;
+
+-- Texto en minúsculas y sin tildes, para buscar.
+create or replace function public.bpos__norm(p text)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select translate(lower(coalesce(p, '')),
+    'áàäâãéèëêíìïîóòöôõúùüûñçÁÀÄÂÃÉÈËÊÍÌÏÎÓÒÖÔÕÚÙÜÛÑÇ',
+    'aaaaaeeeeiiiiooooouuuuncaaaaaeeeeiiiiooooouuuunc')
+$$;
+
+-- JSON tolerante: un valor dañado en el Padel Manager no detiene la importación.
+create or replace function public.bpos__json(p text)
+returns jsonb language plpgsql immutable set search_path = public, pg_temp as $$
+begin
+  return p::jsonb;
+exception when others then
+  return null;
+end $$;
+
+create or replace function public.bpos__cliente_json(p_id uuid)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  select jsonb_build_object(
+    'id', c.id, 'nombre', c.nombre, 'apellido', c.apellido, 'nombre_completo', btrim(c.nombre || ' ' || coalesce(c.apellido, '')),
+    'documento', c.documento, 'fecha_nacimiento', c.fecha_nacimiento, 'telefono', c.telefono, 'email', c.email,
+    'notas', c.notas, 'origen', c.origen, 'pm_reservas', c.pm_reservas, 'pm_facturado', c.pm_facturado,
+    'pm_ultima', c.pm_ultima, 'creado_en', c.creado_en)
+  from public.bpos_clientes c where c.id = p_id
+$$;
+
+-- Productos activos de una cuenta, como quedan en el historial de cancelaciones.
+create or replace function public.bpos__items_json(p_cuenta uuid)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'nombre', i.nombre, 'cantidad', i.cantidad,
+           'importe', coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint) order by i.creado_en, i.id), '[]'::jsonb)
+    from public.bpos_items i where i.cuenta_id = p_cuenta and not i.anulado
+$$;
+
+-- Guarda una cancelación en el historial. Va a la caja abierta; si no hay caja abierta,
+-- queda pendiente y entra en la próxima caja que se abra (ver bpos_abrir_turno).
+create or replace function public.bpos__cancelar(
+  p_tipo text, p_cuenta public.bpos_cuentas, p_uid uuid, p_motivo text, p_valor bigint, p_abonos bigint, p_items jsonb)
+returns void language sql security definer set search_path = public, pg_temp as $$
+  insert into public.bpos_cancelaciones (tipo, cuenta_id, cuenta_nombre, abierta_en, turno_id, usuario_id, motivo, valor, abonos, items)
+  values (p_tipo, p_cuenta.id, coalesce(p_cuenta.cliente_nombre, p_cuenta.nombre), p_cuenta.abierta_en,
+          public.bpos__turno_abierto(), p_uid, btrim(p_motivo), coalesce(p_valor, 0), coalesce(p_abonos, 0),
+          coalesce(p_items, '[]'::jsonb))
+$$;
+
+-- Cantidad que el mismo usuario agregó a la línea en los últimos 2 minutos: quitarla es corregir
+-- un toque equivocado y no pide motivo. Lo demás pide motivo y va al historial de cancelaciones.
+create or replace function public.bpos__correccion_libre(i public.bpos_items, p_uid uuid)
+returns numeric language sql stable set search_path = public, pg_temp as $$
+  select case when i.tocado_por = p_uid and i.tocado_en > now() - interval '2 minutes'
+              then coalesce(i.tocado_cant, 0) else 0 end
+$$;
+
 create or replace function public.bpos__cuenta_json(p_cuenta uuid)
 returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
   select jsonb_build_object(
     'id', c.id, 'numero', c.numero, 'nombre', c.nombre, 'mesa_id', c.mesa_id, 'mesa', m.nombre,
     'estado', c.estado, 'notas', c.notas,
+    'cliente_id', c.cliente_id, 'cliente', case when c.cliente_id is not null then public.bpos__cliente_json(c.cliente_id) end,
     'cliente_nombre', c.cliente_nombre, 'cliente_doc', c.cliente_doc, 'cliente_email', c.cliente_email, 'ref_factura', c.ref_factura,
     'fe_estado', c.fe_estado, 'fe_numero', c.fe_numero, 'fe_cufe', c.fe_cufe, 'fe_error', c.fe_error, 'fe_id', c.fe_id,
     'descuento', t.descuento, 'descuento_motivo', c.descuento_motivo, 'propina', t.propina,
@@ -371,6 +493,21 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'cuentas_anuladas', (select count(*) from public.bpos_cuentas a
                           where a.estado = 'anulada' and a.anulada_en >= t.abierto_en
                             and a.anulada_en <= coalesce(t.cerrado_en, now())),
+    -- Trazabilidad: pre-cuentas canceladas sin pagar, productos quitados y comprobantes anulados en esta caja.
+    'cancelaciones', coalesce((select jsonb_agg(jsonb_build_object(
+                                   'tipo', x.tipo, 'creado_en', x.creado_en, 'cuenta', x.cuenta_nombre, 'abierta_en', x.abierta_en,
+                                   'valor', x.valor, 'abonos', x.abonos, 'motivo', x.motivo, 'por', u.nombre, 'items', x.items)
+                                   order by x.creado_en)
+                                 from public.bpos_cancelaciones x left join public.bpos_usuarios u on u.user_id = x.usuario_id
+                                where x.turno_id = p_turno), '[]'::jsonb),
+    'cancelaciones_resumen', (select jsonb_build_object(
+                                 'precuenta', jsonb_build_object('n', count(*) filter (where tipo = 'precuenta'),
+                                                                 'valor', coalesce(sum(valor) filter (where tipo = 'precuenta'), 0)),
+                                 'producto', jsonb_build_object('n', count(*) filter (where tipo = 'producto'),
+                                                                'valor', coalesce(sum(valor) filter (where tipo = 'producto'), 0)),
+                                 'comprobante', jsonb_build_object('n', count(*) filter (where tipo = 'comprobante'),
+                                                                   'valor', coalesce(sum(valor) filter (where tipo = 'comprobante'), 0)))
+                                from public.bpos_cancelaciones where turno_id = p_turno),
     'movimientos', coalesce((select jsonb_agg(jsonb_build_object('tipo', m.tipo, 'monto', m.monto, 'motivo', m.motivo,
                                    'creado_en', m.creado_en, 'por', u.nombre) order by m.creado_en)
                                from public.bpos_mov_caja m left join public.bpos_usuarios u on u.user_id = m.creado_por
@@ -428,8 +565,11 @@ end $$;
 -- Cuentas
 -- ---------------------------------------------------------------------
 drop function if exists public.bpos_abrir_cuenta(uuid, text);
+drop function if exists public.bpos_abrir_cuenta(text, text, text);
 -- La cuenta es del cliente: se abre con su nombre (pestaña). Sin nombre = venta rápida de mostrador.
-create or replace function public.bpos_abrir_cuenta(p_nombre text default null, p_doc text default null, p_notas text default null)
+-- p_cliente: cliente de la base; si no viene nombre se usa el suyo, y su documento y correo.
+create or replace function public.bpos_abrir_cuenta(
+  p_nombre text default null, p_doc text default null, p_notas text default null, p_cliente uuid default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
@@ -437,7 +577,13 @@ declare
   v_base text;
   v_n int := 1;
   v_id uuid;
+  k public.bpos_clientes;
 begin
+  if p_cliente is not null then
+    select * into k from public.bpos_clientes where id = p_cliente;
+    if not found then raise exception 'Cliente no encontrado.'; end if;
+    if v_nombre = '' then v_nombre := left(btrim(k.nombre || ' ' || coalesce(k.apellido, '')), 80); end if;
+  end if;
   if v_nombre = '' then
     v_base := 'Venta rápida ' || to_char(now() at time zone 'America/Bogota', 'HH24:MI');
     v_nombre := v_base;
@@ -448,27 +594,39 @@ begin
   elsif exists (select 1 from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre)) then
     raise exception 'Ya hay una cuenta abierta para %.', v_nombre;
   end if;
-  insert into public.bpos_cuentas (nombre, cliente_doc, notas, abierta_por)
-  values (v_nombre, nullif(btrim(coalesce(p_doc, '')), ''), nullif(btrim(coalesce(p_notas, '')), ''), v_uid)
+  insert into public.bpos_cuentas (nombre, cliente_doc, cliente_email, cliente_id, notas, abierta_por)
+  values (v_nombre, coalesce(nullif(btrim(coalesce(p_doc, '')), ''), k.documento), k.email, k.id,
+          nullif(btrim(coalesce(p_notas, '')), ''), v_uid)
   returning id into v_id;
-  perform public.bpos__aud(v_uid, 'abrir_cuenta', v_id, jsonb_build_object('nombre', v_nombre));
+  perform public.bpos__aud(v_uid, 'abrir_cuenta', v_id, jsonb_build_object('nombre', v_nombre, 'cliente', k.id));
   return public.bpos__cuenta_json(v_id);
 end $$;
 
 drop function if exists public.bpos_editar_cuenta(uuid, text, uuid, text);
-create or replace function public.bpos_editar_cuenta(p_cuenta uuid, p_nombre text, p_doc text default null, p_notas text default null)
+drop function if exists public.bpos_editar_cuenta(uuid, text, text, text);
+-- p_cliente es el cliente de la base ligado a la cuenta (null = sin cliente).
+create or replace function public.bpos_editar_cuenta(
+  p_cuenta uuid, p_nombre text, p_doc text default null, p_notas text default null, p_cliente uuid default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
   c public.bpos_cuentas := public.bpos__cuenta_abierta(p_cuenta);
   v_nombre text := left(regexp_replace(btrim(coalesce(p_nombre, '')), '\s+', ' ', 'g'), 80);
+  k public.bpos_clientes;
 begin
+  if p_cliente is not null then
+    select * into k from public.bpos_clientes where id = p_cliente;
+    if not found then raise exception 'Cliente no encontrado.'; end if;
+    if v_nombre = '' then v_nombre := left(btrim(k.nombre || ' ' || coalesce(k.apellido, '')), 80); end if;
+  end if;
   if v_nombre = '' then raise exception 'Escribe el nombre del cliente.'; end if;
   if exists (select 1 from public.bpos_cuentas where estado = 'abierta' and id <> c.id and lower(btrim(nombre)) = lower(v_nombre)) then
     raise exception 'Ya hay una cuenta abierta para %.', v_nombre;
   end if;
   update public.bpos_cuentas
-     set nombre = v_nombre, cliente_doc = nullif(btrim(coalesce(p_doc, '')), ''), notas = nullif(btrim(coalesce(p_notas, '')), '')
+     set nombre = v_nombre, cliente_doc = coalesce(nullif(btrim(coalesce(p_doc, '')), ''), k.documento),
+         notas = nullif(btrim(coalesce(p_notas, '')), ''), cliente_id = k.id,
+         cliente_email = case when k.id is not null then coalesce(k.email, cliente_email) else cliente_email end
    where id = c.id;
   return public.bpos__cuenta_json(c.id);
 end $$;
@@ -523,20 +681,32 @@ begin
      order by creado_en limit 1;
   end if;
   if v_item is not null then
-    update public.bpos_items set cantidad = cantidad + p_cantidad where id = v_item;
+    update public.bpos_items
+       set cantidad = cantidad + p_cantidad,
+           tocado_cant = case when tocado_por = v_uid and tocado_en > now() - interval '2 minutes'
+                              then coalesce(tocado_cant, 0) + p_cantidad else p_cantidad end,
+           tocado_en = now(), tocado_por = v_uid
+     where id = v_item;
   else
-    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por)
-    values (c.id, p.id, left(v_nombre, 120), v_precio, p_cantidad, p.impuesto, p.impuesto_pct, v_nota, v_uid);
+    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por,
+                                   tocado_en, tocado_por, tocado_cant)
+    values (c.id, p.id, left(v_nombre, 120), v_precio, p_cantidad, p.impuesto, p.impuesto_pct, v_nota, v_uid,
+            now(), v_uid, p_cantidad);
   end if;
   return public.bpos__cuenta_json(c.id);
 end $$;
 
-create or replace function public.bpos_cantidad_item(p_item uuid, p_cantidad numeric)
+drop function if exists public.bpos_cantidad_item(uuid, numeric);
+-- Bajar la cantidad es quitar producto de la pre-cuenta: pide motivo y va al historial,
+-- salvo que se corrija lo que el mismo usuario agregó en los últimos 2 minutos.
+create or replace function public.bpos_cantidad_item(p_item uuid, p_cantidad numeric, p_motivo text default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
   i public.bpos_items;
   c public.bpos_cuentas;
+  v_quita numeric;
+  v_libre numeric;
 begin
   select * into i from public.bpos_items where id = p_item and not anulado;
   if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
@@ -546,8 +716,26 @@ begin
   end if;
   if p_cantidad is null or p_cantidad <= 0 or p_cantidad > 1000 then raise exception 'Cantidad inválida.'; end if;
   if p_cantidad < i.cantidad then
+    v_quita := i.cantidad - p_cantidad;
+    v_libre := public.bpos__correccion_libre(i, v_uid);
+    if v_quita <= v_libre then
+      update public.bpos_items set tocado_cant = tocado_cant - v_quita where id = i.id;
+    else
+      if length(btrim(coalesce(p_motivo, ''))) < 5 then
+        raise exception 'Escribe el motivo para quitar % (queda en el historial y en el cierre de caja).', i.nombre;
+      end if;
+      perform public.bpos__cancelar('producto', c, v_uid, p_motivo, round(i.precio * v_quita)::bigint, 0,
+        jsonb_build_array(jsonb_build_object('nombre', i.nombre, 'cantidad', v_quita, 'importe', round(i.precio * v_quita)::bigint)));
+    end if;
     perform public.bpos__aud(v_uid, 'reducir_item', c.id,
-      jsonb_build_object('item', i.nombre, 'de', i.cantidad, 'a', p_cantidad, 'precio', i.precio));
+      jsonb_build_object('item', i.nombre, 'de', i.cantidad, 'a', p_cantidad, 'precio', i.precio,
+                         'motivo', nullif(btrim(coalesce(p_motivo, '')), ''), 'correccion', v_quita <= v_libre));
+  elsif p_cantidad > i.cantidad then
+    update public.bpos_items
+       set tocado_cant = case when tocado_por = v_uid and tocado_en > now() - interval '2 minutes'
+                              then coalesce(tocado_cant, 0) + (p_cantidad - i.cantidad) else p_cantidad - i.cantidad end,
+           tocado_en = now(), tocado_por = v_uid
+     where id = i.id;
   end if;
   update public.bpos_items set cantidad = p_cantidad where id = i.id;
   if (select saldo from public.bpos__totales(c.id)) < 0 then
@@ -556,21 +744,35 @@ begin
   return public.bpos__cuenta_json(c.id);
 end $$;
 
+-- Quitar una línea de la pre-cuenta pide motivo y queda en el historial de cancelaciones,
+-- salvo que el mismo usuario la haya agregado en los últimos 2 minutos (toque equivocado).
 create or replace function public.bpos_quitar_item(p_item uuid, p_motivo text default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
   i public.bpos_items;
   c public.bpos_cuentas;
+  v_importe bigint;
+  v_corr boolean;
 begin
   select * into i from public.bpos_items where id = p_item and not anulado;
   if not found then raise exception 'Producto no encontrado en la cuenta.'; end if;
   c := public.bpos__cuenta_abierta(i.cuenta_id);
+  v_importe := coalesce(i.importe_manual, round(i.precio * i.cantidad))::bigint;
+  v_corr := i.importe_manual is null and i.cantidad <= public.bpos__correccion_libre(i, v_uid);
+  if not v_corr and length(btrim(coalesce(p_motivo, ''))) < 5 then
+    raise exception 'Escribe el motivo para quitar % (queda en el historial y en el cierre de caja).', i.nombre;
+  end if;
   update public.bpos_items
-     set anulado = true, anulado_por = v_uid, anulado_en = now(), anulado_motivo = nullif(btrim(coalesce(p_motivo, '')), '')
+     set anulado = true, anulado_por = v_uid, anulado_en = now(),
+         anulado_motivo = coalesce(nullif(btrim(coalesce(p_motivo, '')), ''), 'Corrección al digitar')
    where id = i.id;
+  if not v_corr then
+    perform public.bpos__cancelar('producto', c, v_uid, p_motivo, v_importe, 0,
+      jsonb_build_array(jsonb_build_object('nombre', i.nombre, 'cantidad', i.cantidad, 'importe', v_importe)));
+  end if;
   perform public.bpos__aud(v_uid, 'quitar_item', c.id,
-    jsonb_build_object('item', i.nombre, 'cantidad', i.cantidad, 'precio', i.precio, 'motivo', p_motivo));
+    jsonb_build_object('item', i.nombre, 'cantidad', i.cantidad, 'precio', i.precio, 'motivo', p_motivo, 'correccion', v_corr));
   if (select saldo from public.bpos__totales(c.id)) < 0 then
     raise exception 'Esta cuenta ya tiene pagos por más de lo que quedaría. Quita primero un pago.';
   end if;
@@ -824,9 +1026,11 @@ end $$;
 -- Cierra una cuenta pagada: descuenta inventario y asigna consecutivo.
 -- Si la facturación electrónica está encendida, la cuenta queda 'pendiente' para enviarla a Siigo.
 drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text);
+drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text, text);
+-- p_cliente: cliente de la base a quien se factura (su nombre, documento y correo completan lo que no venga).
 create or replace function public.bpos_cerrar_cuenta(
   p_cuenta uuid, p_cliente_nombre text default null, p_cliente_doc text default null, p_ref_factura text default null,
-  p_cliente_email text default null)
+  p_cliente_email text default null, p_cliente uuid default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
@@ -835,9 +1039,11 @@ declare
   t record;
   r record;
   v_stock numeric;
+  k public.bpos_clientes;
 begin
   if v_turno is null then raise exception 'Abre la caja antes de cerrar cuentas.'; end if;
   c := public.bpos__cuenta_abierta(p_cuenta);
+  select * into k from public.bpos_clientes where id = coalesce(p_cliente, c.cliente_id);
   if not exists (select 1 from public.bpos_items where cuenta_id = c.id and not anulado) then
     raise exception 'La cuenta no tiene productos. Si no se usó, anúlala.';
   end if;
@@ -860,9 +1066,11 @@ begin
   update public.bpos_cuentas
      set estado = 'pagada', numero = nextval('public.bpos_comprobante_seq'), turno_id = v_turno,
          cerrada_por = v_uid, cerrada_en = now(), descuento = t.descuento,
-         cliente_nombre = coalesce(nullif(btrim(coalesce(p_cliente_nombre, '')), ''), c.nombre),
-         cliente_doc = coalesce(nullif(btrim(coalesce(p_cliente_doc, '')), ''), c.cliente_doc),
-         cliente_email = coalesce(nullif(lower(btrim(coalesce(p_cliente_email, ''))), ''), c.cliente_email),
+         cliente_id = k.id,
+         cliente_nombre = coalesce(nullif(btrim(coalesce(p_cliente_nombre, '')), ''),
+                                   nullif(btrim(k.nombre || ' ' || coalesce(k.apellido, '')), ''), c.nombre),
+         cliente_doc = coalesce(nullif(btrim(coalesce(p_cliente_doc, '')), ''), k.documento, c.cliente_doc),
+         cliente_email = coalesce(nullif(lower(btrim(coalesce(p_cliente_email, ''))), ''), k.email, c.cliente_email),
          ref_factura = nullif(btrim(coalesce(p_ref_factura, '')), ''),
          fe_estado = case when public.bpos__fe_activa() and t.subtotal - t.descuento > 0 then 'pendiente' else 'no_aplica' end
    where id = c.id;
@@ -890,13 +1098,22 @@ declare
   v_pagos boolean;
   r record;
   v_stock numeric;
+  t record;
+  v_foto jsonb;
 begin
-  if length(btrim(coalesce(p_motivo, ''))) < 3 then raise exception 'Escribe el motivo de la anulación.'; end if;
   select * into c from public.bpos_cuentas where id = p_cuenta for update;
   if not found then raise exception 'Cuenta no encontrada.'; end if;
   if c.estado = 'anulada' then raise exception 'La cuenta ya está anulada.'; end if;
+  if length(btrim(coalesce(p_motivo, ''))) < 10 then
+    raise exception '%', case when c.estado = 'abierta'
+      then 'Explica por qué se cancela la pre-cuenta (mínimo 10 letras): queda en el historial y en el cierre de caja.'
+      else 'Explica por qué se anula el comprobante (mínimo 10 letras).' end;
+  end if;
   v_items := exists (select 1 from public.bpos_items where cuenta_id = c.id and not anulado);
   v_pagos := exists (select 1 from public.bpos_pagos where cuenta_id = c.id and not anulado);
+  -- Foto de lo que tenía antes de anularla, para el historial.
+  select * into t from public.bpos__totales(c.id);
+  v_foto := public.bpos__items_json(c.id);
 
   if c.estado = 'abierta' then
     if v_pagos and v_rol <> 'admin' then
@@ -931,6 +1148,8 @@ begin
   update public.bpos_cuentas
      set estado = 'anulada', anulada_por = v_uid, anulada_en = now(), anulacion_motivo = btrim(p_motivo)
    where id = c.id;
+  perform public.bpos__cancelar(case when c.estado = 'abierta' then 'precuenta' else 'comprobante' end,
+                                c, v_uid, p_motivo, t.total, t.pagado, v_foto);
   perform public.bpos__aud(v_uid, 'anular_cuenta', c.id,
     jsonb_build_object('motivo', p_motivo, 'estado_anterior', c.estado, 'tenia_items', v_items));
   return public.bpos__cuenta_json(c.id);
@@ -982,6 +1201,8 @@ begin
   if public.bpos__turno_abierto() is not null then raise exception 'Ya hay una caja abierta.'; end if;
   if p_base is null or p_base < 0 then raise exception 'La base debe ser 0 o más.'; end if;
   insert into public.bpos_turnos (abierto_por, base) values (v_uid, p_base) returning id into v_id;
+  -- Lo que se canceló mientras la caja estaba cerrada queda en esta caja y sale en su cierre.
+  update public.bpos_cancelaciones set turno_id = v_id where turno_id is null;
   perform public.bpos__aud(v_uid, 'abrir_turno', null, jsonb_build_object('base', p_base));
   return public.bpos__turno_resumen(v_id);
 end $$;
@@ -1138,7 +1359,17 @@ begin
     'cuentas_anuladas', (select count(*) from public.bpos_cuentas
                           where estado = 'anulada' and case when p_turno is not null
                                                then anulada_en between t.abierto_en and coalesce(t.cerrado_en, now())
-                                               else public.bpos__jornada(anulada_en) between p_desde and p_hasta end)
+                                               else public.bpos__jornada(anulada_en) between p_desde and p_hasta end),
+    'cancelaciones', (select jsonb_build_object(
+                         'precuenta', jsonb_build_object('n', count(*) filter (where tipo = 'precuenta'),
+                                                         'valor', coalesce(sum(valor) filter (where tipo = 'precuenta'), 0)),
+                         'producto', jsonb_build_object('n', count(*) filter (where tipo = 'producto'),
+                                                        'valor', coalesce(sum(valor) filter (where tipo = 'producto'), 0)),
+                         'comprobante', jsonb_build_object('n', count(*) filter (where tipo = 'comprobante'),
+                                                           'valor', coalesce(sum(valor) filter (where tipo = 'comprobante'), 0)))
+                        from public.bpos_cancelaciones x
+                       where case when p_turno is not null then x.turno_id = p_turno
+                                  else public.bpos__jornada(x.creado_en) between p_desde and p_hasta end)
   ) into v;
   return v;
 end $$;
@@ -1431,6 +1662,250 @@ begin
   if not found then raise exception 'Usuario no encontrado.'; end if;
   perform public.bpos__aud(v_uid, 'guardar_usuario', null, jsonb_build_object('user', p_user, 'rol', p_rol, 'activo', p_activo));
   return public.bpos_usuarios_lista();
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Historial de cancelaciones (administrador)
+-- ---------------------------------------------------------------------
+-- Pre-cuentas canceladas sin pagar, productos quitados y comprobantes anulados, de una caja o de un rango de jornadas.
+create or replace function public.bpos_cancelaciones(p_desde date default null, p_hasta date default null, p_turno uuid default null)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir(true);
+begin
+  if p_turno is null and (p_desde is null or p_hasta is null) then raise exception 'Indica la caja o el rango de fechas.'; end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'id', x.id, 'tipo', x.tipo, 'creado_en', x.creado_en, 'cuenta', x.cuenta_nombre, 'abierta_en', x.abierta_en,
+             'valor', x.valor, 'abonos', x.abonos, 'motivo', x.motivo, 'items', x.items, 'por', u.nombre,
+             'caja', tt.numero) order by x.creado_en desc)
+      from public.bpos_cancelaciones x
+      left join public.bpos_usuarios u on u.user_id = x.usuario_id
+      left join public.bpos_turnos tt on tt.id = x.turno_id
+     where case when p_turno is not null then x.turno_id = p_turno
+                else public.bpos__jornada(x.creado_en) between p_desde and p_hasta end), '[]'::jsonb);
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Clientes
+-- ---------------------------------------------------------------------
+-- Toda la base con lo que ha comprado cada uno en el POS y lo que ha pagado en reservas (Padel Manager).
+create or replace function public.bpos_clientes(p_limite int default 5000)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir();
+begin
+  return jsonb_build_object(
+    'importacion', (select valor from public.bpos_config where clave = 'clientes_pm'),
+    'clientes', coalesce((
+      with ventas as (
+        select c.cliente_id, count(*) as compras, max(c.cerrada_en) as ultima,
+               sum(coalesce(s.subtotal, 0) - least(c.descuento, coalesce(s.subtotal, 0)))::bigint as total
+          from public.bpos_cuentas c
+          left join lateral (select sum(coalesce(i.importe_manual, round(i.precio * i.cantidad))) as subtotal
+                               from public.bpos_items i where i.cuenta_id = c.id and not i.anulado) s on true
+         where c.estado = 'pagada' and c.cliente_id is not null
+         group by c.cliente_id)
+      select jsonb_agg(public.bpos__cliente_json(k.id) || jsonb_build_object(
+               'pos_compras', coalesce(v.compras, 0), 'pos_total', coalesce(v.total, 0), 'pos_ultima', v.ultima)
+               order by coalesce(v.total, 0) + k.pm_facturado desc, k.nombre)
+        from (select * from public.bpos_clientes order by nombre limit least(greatest(coalesce(p_limite, 5000), 1), 20000)) k
+        left join ventas v on v.cliente_id = k.id), '[]'::jsonb));
+end $$;
+
+-- Búsqueda rápida para abrir una cuenta o facturar: nombre, apellido, documento, teléfono o correo.
+create or replace function public.bpos_clientes_buscar(p_q text, p_limite int default 8)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_palabras text[] := array(select '%' || w || '%' from regexp_split_to_table(btrim(public.bpos__norm(p_q)), '\s+') w where w <> '');
+  v_digitos text := regexp_replace(coalesce(p_q, ''), '\D', '', 'g');
+begin
+  if coalesce(array_length(v_palabras, 1), 0) = 0 then return '[]'::jsonb; end if;
+  return coalesce((
+    select jsonb_agg(public.bpos__cliente_json(x.id) order by x.orden, x.peso desc, x.nombre)
+      from (select k.id, k.nombre,
+                   case when public.bpos__norm(k.nombre || ' ' || coalesce(k.apellido, '')) like ltrim(v_palabras[1], '%') then 0 else 1 end as orden,
+                   k.pm_facturado as peso
+              from public.bpos_clientes k
+             where public.bpos__norm(k.nombre || ' ' || coalesce(k.apellido, '') || ' ' || coalesce(k.documento, '') || ' ' ||
+                                     coalesce(k.email, '')) like all (v_palabras)
+                or (length(v_digitos) >= 4 and (k.telefono like '%' || v_digitos || '%' or k.documento like v_digitos || '%'))
+             order by 3, 4 desc, k.nombre
+             limit least(greatest(coalesce(p_limite, 8), 1), 50)) x), '[]'::jsonb);
+end $$;
+
+-- Crea o actualiza un cliente. Sin id, si ya hay uno con la misma cédula/NIT o teléfono, se actualiza ese
+-- (no se duplican). p->>'completar' = true (al facturar): solo pone los datos que vienen, sin borrar los demás.
+create or replace function public.bpos_guardar_cliente(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_id uuid;
+  v_completar boolean := coalesce((p->>'completar')::boolean, false);
+  v_nombre text := left(regexp_replace(btrim(coalesce(p->>'nombre', '')), '\s+', ' ', 'g'), 60);
+  v_apellido text := nullif(left(regexp_replace(btrim(coalesce(p->>'apellido', '')), '\s+', ' ', 'g'), 60), '');
+  v_doc text := public.bpos__doc(p->>'documento');
+  v_tel text := public.bpos__tel(p->>'telefono');
+  v_email text := nullif(lower(btrim(coalesce(p->>'email', ''))), '');
+  v_notas text := nullif(left(btrim(coalesce(p->>'notas', '')), 300), '');
+  v_nac date;
+  v_existia boolean := false;
+  k public.bpos_clientes;
+begin
+  begin
+    v_id := nullif(p->>'id', '')::uuid;
+  exception when others then raise exception 'Cliente no encontrado.';
+  end;
+  if v_nombre = '' then raise exception 'Escribe el nombre del cliente.'; end if;
+  if v_email is not null and v_email !~ '^[^\s@]+@[^\s@]+\.[^\s@]+$' then raise exception 'Revisa el correo del cliente.'; end if;
+  if btrim(coalesce(p->>'telefono', '')) <> '' and v_tel is null then raise exception 'Revisa el teléfono del cliente.'; end if;
+  begin
+    v_nac := nullif(btrim(coalesce(p->>'fecha_nacimiento', '')), '')::date;
+  exception when others then raise exception 'Revisa la fecha de nacimiento.';
+  end;
+  if v_nac is not null and (v_nac < date '1900-01-01' or v_nac > (now() at time zone 'America/Bogota')::date) then
+    raise exception 'Revisa la fecha de nacimiento.';
+  end if;
+
+  if v_id is null then
+    select id into v_id from public.bpos_clientes
+     where (v_doc is not null and documento = v_doc) or (v_tel is not null and telefono = v_tel)
+     order by (v_doc is not null and documento = v_doc) desc limit 1;
+  end if;
+  if v_id is not null then
+    select * into k from public.bpos_clientes where id = v_id for update;
+    if not found then raise exception 'Cliente no encontrado.'; end if;
+    v_existia := true;
+    if v_completar then
+      v_apellido := coalesce(v_apellido, k.apellido);
+      v_doc := coalesce(v_doc, k.documento);
+      v_tel := coalesce(v_tel, k.telefono);
+      v_email := coalesce(v_email, k.email);
+      v_nac := coalesce(v_nac, k.fecha_nacimiento);
+      v_notas := coalesce(v_notas, k.notas);
+    end if;
+  end if;
+  if v_doc is not null and exists (select 1 from public.bpos_clientes where documento = v_doc and id is distinct from v_id) then
+    raise exception 'La cédula o NIT % ya es de otro cliente.', v_doc;
+  end if;
+  if v_tel is not null and exists (select 1 from public.bpos_clientes where telefono = v_tel and id is distinct from v_id) then
+    raise exception 'El teléfono % ya es de otro cliente.', v_tel;
+  end if;
+
+  if v_existia then
+    update public.bpos_clientes
+       set nombre = v_nombre, apellido = v_apellido, documento = v_doc, telefono = v_tel, email = v_email,
+           fecha_nacimiento = v_nac, notas = v_notas, actualizado_en = now()
+     where id = v_id;
+  else
+    insert into public.bpos_clientes (nombre, apellido, documento, telefono, email, fecha_nacimiento, notas, origen, creado_por)
+    values (v_nombre, v_apellido, v_doc, v_tel, v_email, v_nac, v_notas, 'pos', v_uid)
+    returning id into v_id;
+  end if;
+  perform public.bpos__aud(v_uid, case when v_existia then 'editar_cliente' else 'crear_cliente' end, null,
+    jsonb_build_object('cliente', v_id, 'nombre', btrim(v_nombre || ' ' || coalesce(v_apellido, ''))));
+  return public.bpos__cliente_json(v_id) || jsonb_build_object('existia', v_existia);
+end $$;
+
+-- Trae los clientes del Padel Manager (misma base de Supabase, tabla kv): el directorio de clientes
+-- (nombre, apellido, teléfono, correo) y, de las reservas, cuántas ha tenido cada teléfono, cuánto ha
+-- pagado y la última. También crea a quien reservó pero no está en el directorio.
+-- Se puede correr cuantas veces se quiera: no duplica y no pisa lo que se editó en el POS.
+-- Interna (también se puede correr en el SQL Editor: select public.bpos__clientes_importar_pm(null);).
+create or replace function public.bpos__clientes_importar_pm(p_uid uuid)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := p_uid;
+  v_hoy text := to_char(now() at time zone 'America/Bogota', 'YYYY-MM-DD');
+  v_nuevos int := 0;
+  v_actualizados int := 0;
+  v_directorio int := 0;
+  v_solo_reservas int := 0;
+  v_id uuid;
+  v_res jsonb;
+  r record;
+begin
+  if to_regclass('public.kv') is null then
+    raise exception 'No encontré la base del Padel Manager (tabla kv) en este proyecto de Supabase.';
+  end if;
+  for r in
+    with dir as (
+      select distinct on (tel) tel, nombre, apellido, email
+        from (select public.bpos__tel(x.v->>'phone') as tel,
+                     nullif(left(regexp_replace(btrim(coalesce(x.v->>'nombre', '')), '\s+', ' ', 'g'), 60), '') as nombre,
+                     nullif(left(regexp_replace(btrim(coalesce(x.v->>'apellido', '')), '\s+', ' ', 'g'), 60), '') as apellido,
+                     nullif(lower(btrim(coalesce(x.v->>'email', ''))), '') as email
+                from public.kv t
+                cross join lateral (select public.bpos__json(t.value::text) as j) p
+                cross join lateral jsonb_array_elements(case when jsonb_typeof(p.j) = 'array' then p.j else '[]'::jsonb end) x(v)
+               where t.key = 'clientes-directorio' and jsonb_typeof(x.v) = 'object') d
+       where tel is not null
+       order by tel, (email is not null) desc),
+    reservas as (
+      -- Una reserva ocupa varios bloques de 30 min con el mismo groupId: se cuenta una vez.
+      select public.bpos__tel(max(s.v->>'phone')) as tel, min(s.fecha) as fecha,
+             max(nullif(btrim(s.v->>'name'), '')) as nombre,
+             max(nullif(lower(btrim(s.v->>'email')), '')) as email,
+             max(case when jsonb_typeof(s.v->'paidAmount') = 'number' then (s.v->>'paidAmount')::numeric
+                      when s.v->>'paymentStatus' = 'paid' and jsonb_typeof(s.v->'price') = 'number' then (s.v->>'price')::numeric
+                      else 0 end) as pagado
+        from (select substr(t.key, 8) as fecha, t.key, e.slot, e.v
+                from public.kv t
+                cross join lateral (select public.bpos__json(t.value::text) as j) p
+                cross join lateral jsonb_each(case when jsonb_typeof(p.j) = 'object' then p.j else '{}'::jsonb end) e(slot, v)
+               where t.key like 'cancha:%') s
+       where jsonb_typeof(s.v) = 'object' and coalesce(s.v->>'bookingType', 'cancha') <> 'bloqueo'
+       group by coalesce(s.v->>'groupId', s.key || '|' || s.slot)),
+    pm as (
+      select tel,
+             count(*) filter (where fecha <= v_hoy) as reservas,
+             coalesce(sum(pagado), 0)::bigint as facturado,
+             max(fecha) filter (where fecha <= v_hoy) as ultima,
+             (array_agg(nombre order by fecha desc) filter (where nombre is not null))[1] as nombre,
+             (array_agg(email order by fecha desc) filter (where email is not null))[1] as email
+        from reservas where tel is not null group by tel)
+    select coalesce(d.tel, m.tel) as tel, d.tel is not null as en_directorio,
+           coalesce(d.nombre, split_part(m.nombre, ' ', 1), 'Cliente') as nombre,
+           case when d.tel is not null then d.apellido
+                else nullif(btrim(substr(m.nombre, length(split_part(m.nombre, ' ', 1)) + 1)), '') end as apellido,
+           coalesce(d.email, m.email) as email,
+           coalesce(m.reservas, 0) as reservas, coalesce(m.facturado, 0) as facturado,
+           case when m.ultima ~ '^\d{4}-\d{2}-\d{2}$' then m.ultima::date end as ultima
+      from dir d full join pm m on m.tel = d.tel
+  loop
+    if r.en_directorio then v_directorio := v_directorio + 1; else v_solo_reservas := v_solo_reservas + 1; end if;
+    select id into v_id from public.bpos_clientes where telefono = r.tel;
+    if v_id is null and r.email is not null then
+      select id into v_id from public.bpos_clientes where telefono is null and lower(email) = r.email order by creado_en limit 1;
+    end if;
+    if v_id is null then
+      insert into public.bpos_clientes (nombre, apellido, telefono, email, origen, pm_reservas, pm_facturado, pm_ultima, pm_actualizado, creado_por)
+      values (r.nombre, r.apellido, r.tel, r.email, case when r.en_directorio then 'padel_manager' else 'reserva' end,
+              r.reservas, r.facturado, r.ultima, now(), v_uid);
+      v_nuevos := v_nuevos + 1;
+    else
+      update public.bpos_clientes
+         set apellido = coalesce(apellido, r.apellido), telefono = coalesce(telefono, r.tel), email = coalesce(email, r.email),
+             pm_reservas = r.reservas, pm_facturado = r.facturado, pm_ultima = r.ultima, pm_actualizado = now(),
+             actualizado_en = now()
+       where id = v_id;
+      v_actualizados := v_actualizados + 1;
+    end if;
+  end loop;
+  v_res := jsonb_build_object('fecha', now(), 'nuevos', v_nuevos, 'actualizados', v_actualizados,
+                              'directorio', v_directorio, 'solo_reservas', v_solo_reservas,
+                              'total', (select count(*) from public.bpos_clientes));
+  insert into public.bpos_config (clave, valor) values ('clientes_pm', v_res)
+  on conflict (clave) do update set valor = excluded.valor, actualizado_en = now();
+  perform public.bpos__aud(v_uid, 'importar_clientes_pm', null, v_res);
+  return v_res;
+end $$;
+
+-- Desde el POS (administrador): botón «Traer del Padel Manager» en Clientes.
+create or replace function public.bpos_clientes_importar_pm()
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir(true);
+begin
+  return public.bpos__clientes_importar_pm(v_uid);
 end $$;
 
 -- ---------------------------------------------------------------------

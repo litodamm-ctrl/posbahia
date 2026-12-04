@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { usePos, Campo, Seg } from './comun.jsx';
 import { pesos, num, diaJornada, metodoNombre, areaNombre, fechaHora } from '../lib/format.js';
 import { escribirCsv, descargar } from '../lib/csv.js';
+import { TIPO_CANCEL } from './Caja.jsx';
 
 function rango(preset, corte) {
   const hoy = diaJornada(corte);
@@ -37,6 +38,7 @@ export default function Reportes() {
   const [turnos, setTurnos] = useState([]);
   const [turno, setTurno] = useState('');
   const [r, setR] = useState(null);
+  const [canc, setCanc] = useState([]);
 
   useEffect(() => { llamar('bpos_turnos', { p_limite: 40 }, { silencioso: true }).then((t) => { setTurnos(t); if (t[0]) setTurno((x) => x || t[0].id); }).catch(() => {}); }, [llamar]);
   const filtro = preset === 'caja' ? (turno ? { p_turno: turno } : null) : { p_desde: desde, p_hasta: hasta };
@@ -44,6 +46,7 @@ export default function Reportes() {
   useEffect(() => {
     if (!filtro) return;
     llamar('bpos_reporte', filtro).then(setR).catch(() => {});
+    llamar('bpos_cancelaciones', filtro, { silencioso: true }).then(setCanc).catch(() => setCanc([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [llamar, clave]);
 
@@ -59,6 +62,18 @@ export default function Reportes() {
       { titulo: 'categoria', valor: 'categoria' }, { titulo: 'area', valor: 'area' }, { titulo: 'cantidad', valor: 'cantidad' },
       { titulo: 'precio', valor: 'precio' }, { titulo: 'importe', valor: 'importe' }, { titulo: 'impuesto', valor: 'impuesto' },
       { titulo: 'impuesto_pct', valor: 'impuesto_pct' },
+    ]));
+  };
+
+  const exportarCancelaciones = () => {
+    if (!canc.length) return avisar('No hay cancelaciones en ese periodo.');
+    const nombre = preset === 'caja' ? `caja-${turnos.find((t) => t.id === turno)?.numero}` : `${desde}_${hasta}`;
+    descargar(`cancelaciones-bahia-${nombre}.csv`, escribirCsv(canc, [
+      { titulo: 'fecha', valor: (x) => fechaHora(x.creado_en) }, { titulo: 'caja', valor: 'caja' },
+      { titulo: 'tipo', valor: (x) => TIPO_CANCEL[x.tipo] }, { titulo: 'cuenta', valor: 'cuenta' },
+      { titulo: 'productos', valor: (x) => (x.items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ') },
+      { titulo: 'valor', valor: 'valor' }, { titulo: 'abonos_devueltos', valor: 'abonos' },
+      { titulo: 'usuario', valor: 'por' }, { titulo: 'motivo', valor: 'motivo' },
     ]));
   };
 
@@ -142,13 +157,38 @@ export default function Reportes() {
             <section className="tarjeta">
               <h3 style={{ marginBottom: 8 }}>Control</h3>
               <table className="apilar"><tbody>
-                <tr><td>Productos quitados de cuentas</td><td className="n">{r.items_anulados.n} · {pesos(r.items_anulados.total)}</td></tr>
+                <tr><td>Pre-cuentas canceladas sin pagar</td><td className="n">{r.cancelaciones?.precuenta.n ?? 0} · {pesos(r.cancelaciones?.precuenta.valor ?? 0)}</td></tr>
+                <tr><td>Productos quitados con motivo</td><td className="n">{r.cancelaciones?.producto.n ?? 0} · {pesos(r.cancelaciones?.producto.valor ?? 0)}</td></tr>
+                <tr><td className="suave">Líneas quitadas en total (con correcciones al digitar)</td><td className="n suave">{r.items_anulados.n} · {pesos(r.items_anulados.total)}</td></tr>
                 <tr><td>Valores bajados a mano</td><td className="n">{r.valores_bajados?.n ?? 0} · {pesos(r.valores_bajados?.total ?? 0)}</td></tr>
-                <tr><td>Cuentas anuladas</td><td className="n">{r.cuentas_anuladas}</td></tr>
+                <tr><td>Comprobantes anulados</td><td className="n">{r.cancelaciones?.comprobante.n ?? 0} · {pesos(r.cancelaciones?.comprobante.valor ?? 0)}</td></tr>
                 <tr><td>Descuentos dados</td><td className="n">{pesos(r.descuentos)}</td></tr>
               </tbody></table>
             </section>
           </div>
+          <section className="tarjeta" style={{ display: 'grid', gap: 12 }}>
+            <div className="fila entre">
+              <h3>Historial de cancelaciones</h3>
+              <button className="btn chico" disabled={!canc.length} onClick={exportarCancelaciones}>Exportar CSV</button>
+            </div>
+            {canc.length === 0 ? <div className="vacio peq">Nada cancelado ni anulado en este periodo.</div> : (
+              <div className="tabla-wrap"><table className="apilar">
+                <thead><tr><th>Fecha</th><th>Caja</th><th>Qué</th><th>Cuenta</th><th>Detalle</th><th>Por</th><th>Motivo</th><th className="n">Valor</th></tr></thead>
+                <tbody>{canc.map((x) => (
+                  <tr key={x.id}>
+                    <td data-l="Fecha">{fechaHora(x.creado_en)}</td>
+                    <td data-l="Caja">{x.caja ?? '—'}</td>
+                    <td data-l="Qué"><span className={`etiqueta ${x.tipo === 'producto' ? 'ambar' : 'roja'}`}>{TIPO_CANCEL[x.tipo]}</span></td>
+                    <td data-l="Cuenta">{x.cuenta}</td>
+                    <td data-l="Detalle" className="peq">{(x.items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ') || 'Vacía'}</td>
+                    <td data-l="Por">{x.por}</td>
+                    <td data-l="Motivo" className="cancel-motivo">{x.motivo}</td>
+                    <td className="n" data-l="Valor">{pesos(x.valor)}</td>
+                  </tr>
+                ))}</tbody>
+              </table></div>
+            )}
+          </section>
           {r.por_dia.length > 1 && (
             <section className="tarjeta" style={{ display: 'grid', gap: 12 }}>
               <h3>Por día</h3>

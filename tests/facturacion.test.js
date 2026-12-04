@@ -76,6 +76,11 @@ test('cliente nuevo en Siigo: persona y empresa', () => {
   assert.equal(e.person_type, 'Company');
   assert.equal(e.check_digit, '8');
   assert.deepEqual(e.name, ['Padel SAS']);
+  // Con el cliente de la base: nombre y apellido tal cual, y su celular.
+  const k = clienteSiigo({ doc: leerDocumento('1047382910'), nombre: 'Juan Carlos', apellido: 'Pérez Gómez de la Hoz', telefono: '573001234567', cfg: CFG });
+  assert.deepEqual(k.name, ['Juan Carlos', 'Pérez Gómez de la Hoz']);
+  assert.deepEqual(k.phones, [{ indicative: '57', number: '3001234567' }]);
+  assert.equal(p.phones, undefined);
 });
 
 test('mensajes de error de Siigo', () => {

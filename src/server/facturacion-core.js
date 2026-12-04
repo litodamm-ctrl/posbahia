@@ -179,12 +179,14 @@ export function armarFactura(t, cfg) {
 }
 
 /** Cliente para Siigo: nombres y apellidos de una persona, o razón social de una empresa. */
-export function clienteSiigo({ doc, nombre, email, cfg }) {
+export function clienteSiigo({ doc, nombre, apellido, telefono, email, cfg }) {
   const limpio = String(nombre || '').trim().replace(/\s+/g, ' ') || 'Cliente';
+  const ape = String(apellido || '').trim().replace(/\s+/g, ' ');
+  // Con el apellido de la base de clientes se usa tal cual; si no, se parte el nombre completo por la mitad.
   const partes = limpio.split(' ');
   const mitad = Math.max(1, Math.ceil(partes.length / 2));
-  const nombres = partes.slice(0, mitad).join(' ');
-  const apellidos = partes.slice(mitad).join(' ') || nombres;
+  const nombres = ape ? limpio : partes.slice(0, mitad).join(' ');
+  const apellidos = ape || partes.slice(mitad).join(' ') || nombres;
   const cuerpo = {
     type: 'Customer',
     person_type: doc.nit ? 'Company' : 'Person',
@@ -202,6 +204,8 @@ export function clienteSiigo({ doc, nombre, email, cfg }) {
     contacts: [{ first_name: doc.nit ? limpio : nombres, last_name: doc.nit ? '.' : apellidos, ...(email ? { email } : {}) }],
   };
   if (doc.nit) cuerpo.check_digit = doc.dv;
+  const tel = String(telefono || '').replace(/\D/g, '');
+  if (tel.length >= 7) cuerpo.phones = [{ indicative: tel.length > 10 ? tel.slice(0, tel.length - 10) : '57', number: tel.slice(-10) }];
   return cuerpo;
 }
 
@@ -303,7 +307,15 @@ export function crearHandlerFacturacion({ env, createClient, fetchImpl = fetch }
           if (armada.doc && cfg.crear_clientes !== false) {
             const existentes = lista(await siigo.pedir('GET', `/v1/customers?identification=${encodeURIComponent(armada.doc.numero)}`));
             if (!existentes.length) {
-              await siigo.pedir('POST', '/v1/customers', clienteSiigo({ doc: armada.doc, nombre: t.cuenta.cliente_nombre || t.cuenta.nombre, email: armada.email, cfg }));
+              // Si la cuenta está ligada a un cliente de la base con ese documento, se usan su nombre, apellido y teléfono.
+              const k = t.cuenta.cliente;
+              const mismo = k && String(k.documento || '').replace(/\D/g, '').startsWith(String(armada.doc.numero));
+              await siigo.pedir('POST', '/v1/customers', clienteSiigo({
+                doc: armada.doc, email: armada.email, cfg,
+                nombre: mismo ? k.nombre : (t.cuenta.cliente_nombre || t.cuenta.nombre),
+                apellido: mismo ? k.apellido : null,
+                telefono: mismo ? k.telefono : null,
+              }));
             }
           }
           const clave = `BP${String(t.cuenta.id).replace(/-/g, '').slice(0, 28)}`;

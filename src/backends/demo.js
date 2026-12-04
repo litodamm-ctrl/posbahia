@@ -5,7 +5,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
 
-const VERSION = 'demo-4';
+const VERSION = 'demo-5';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
 
 function guardar(clave, valor) { try { valor == null ? localStorage.removeItem(clave) : localStorage.setItem(clave, valor); } catch { /* sin almacenamiento */ } }
@@ -25,6 +25,35 @@ async function abrirBase() {
   }
 }
 
+// Padel Manager de ejemplo (en Supabase es la tabla kv del mismo proyecto): directorio de clientes y reservas.
+// Nombres y teléfonos inventados.
+const PM_CLIENTES = [
+  ['Juan', 'Pérez', '3001112233', 'juan.perez@ejemplo.co'], ['Laura', 'Gómez', '3002223344', 'laura.g@ejemplo.co'],
+  ['Andrés', 'Martínez', '3013334455', 'andres.m@ejemplo.co'], ['Sofía', 'Herrera', '3024445566', 'sofia.h@ejemplo.co'],
+  ['Camilo', 'Rojas', '3155556677', 'camilo.r@ejemplo.co'], ['Valentina', 'Díaz', '3166667788', ''],
+  ['Mateo', 'Castro', '3177778899', 'mateo.c@ejemplo.co'], ['Isabella', 'Vargas', '3188889900', 'isa.v@ejemplo.co'],
+];
+async function crearPadelManagerDemo(db) {
+  await db.exec(`create table if not exists public.kv (key text primary key, value text, updated_at timestamptz default now(), version int default 1)`);
+  const filas = [['clientes-directorio', JSON.stringify(PM_CLIENTES.map(([nombre, apellido, phone, email]) => ({ nombre, apellido, phone, email })))]];
+  const precios = [150000, 210000, 120000, 210000, 150000];
+  for (let d = 1; d <= 28; d++) {
+    const dia = {};
+    PM_CLIENTES.forEach(([nombre, apellido, phone], i) => {
+      if ((d + i) % 4) return;
+      const inicio = `${String(7 + ((d + i) % 14)).padStart(2, '0')}:00`;
+      const price = precios[(d + i) % precios.length];
+      const slot = { groupId: `demo-${d}-${i}`, bookingType: i === 5 ? 'clase' : 'cancha', name: `${nombre} ${apellido}`, phone, price,
+        ...(d % 5 ? { paidAmount: price, paymentStatus: 'paid' } : { paymentStatus: 'pending' }) };
+      dia[`${inicio}|Cancha ${(i % 2) + 1}`] = slot;
+      dia[`${inicio.slice(0, 3)}30|Cancha ${(i % 2) + 1}`] = slot;
+    });
+    if (d === 9) dia['10:00|Cancha 1'] = { groupId: 'demo-extra', bookingType: 'cancha', name: 'Tomás Ríos', phone: '3199990000', price: 100000, paidAmount: 100000 };
+    filas.push([`cancha:2026-11-${String(d).padStart(2, '0')}`, JSON.stringify(dia)]);
+  }
+  for (const [k, v] of filas) await db.query('insert into public.kv (key, value) values ($1, $2) on conflict (key) do nothing', [k, v]);
+}
+
 async function sembrar(rpc, comoUsuario) {
   const [admin, caja] = DEMO_USUARIOS;
   await comoUsuario(admin.id);
@@ -35,10 +64,15 @@ async function sembrar(rpc, comoUsuario) {
     await rpc('bpos_entrada_stock', { p_producto: p(codigo).id, p_cantidad: q, p_motivo: 'Inventario inicial (demo)' });
   }
   await rpc('bpos_abrir_turno', { p_base: 200000 });
+  // Base de clientes traída del Padel Manager de ejemplo; Juan ya dio su cédula y su cumpleaños.
+  await rpc('bpos_clientes_importar_pm');
+  await rpc('bpos_guardar_cliente', { p: { nombre: 'Juan', apellido: 'Pérez', telefono: '3001112233', documento: '73145662', fecha_nacimiento: '1988-12-14', completar: true } });
+  await rpc('bpos_guardar_cliente', { p: { nombre: 'Andrés', apellido: 'Martínez', telefono: '3013334455', documento: '1047382910', completar: true } });
+  const deLaBase = async (tel) => (await rpc('bpos_clientes_buscar', { p_q: tel }))[0]?.id ?? null;
   await comoUsuario(caja.id);
   // items: [codigo, cantidad, precio, nombre]
-  const cliente = async ({ nombre, doc, items, pagos = [], propina, cerrar = false }) => {
-    let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre, p_doc: doc ?? null });
+  const cliente = async ({ nombre, doc, tel, items, pagos = [], propina, cerrar = false }) => {
+    let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre, p_doc: doc ?? null, p_cliente: tel ? await deLaBase(tel) : null });
     for (const it of items) {
       c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: p(it[0]).id, p_cantidad: it[1] ?? 1, p_precio: it[2] ?? null, p_nombre: it[3] ?? null });
     }
@@ -50,17 +84,24 @@ async function sembrar(rpc, comoUsuario) {
     return c;
   };
   // Cuentas ya cobradas en esta caja
-  await cliente({ nombre: 'Andrés Martínez', doc: '1047382910', items: [['CAN-001', 1, 150000, 'Cancha 2 · 07:00–08:30'], ['CAN-020', 2], ['BAR-010', 4]], pagos: [['nequi', 'saldo']], cerrar: true });
+  await cliente({ nombre: 'Andrés Martínez', doc: '1047382910', tel: '3013334455', items: [['CAN-001', 1, 150000, 'Cancha 2 · 07:00–08:30'], ['CAN-020', 2], ['BAR-010', 4]], pagos: [['nequi', 'saldo']], cerrar: true });
   await cliente({ nombre: 'Venta rápida 09:12', items: [['CAF-002', 2], ['CAF-010', 1]], pagos: [['efectivo', 'saldo', 50000]], cerrar: true });
   await cliente({ nombre: 'Sofía Herrera', items: [['CAN-010', 1], ['CAN-011', 2], ['TIE-001', 1]], pagos: [['tarjeta', 'saldo']], cerrar: true });
   await cliente({ nombre: 'Grupo Camilo', items: [['BAR-001', 6], ['CAF-012', 1], ['BAR-020', 2]], propina: 0.1, pagos: [['tarjeta', 60000], ['efectivo', 'saldo', 100000]], cerrar: true });
   // Cuentas abiertas: la cancha de Juan repartida con Laura y Pedro
-  const juan = await cliente({ nombre: 'Juan Pérez', doc: '73145662', items: [['CAN-001', 1, 210000, 'Cancha 1 · 18:00–19:30'], ['BAR-012', 2], ['BAR-001', 3]], pagos: [['nequi', 30000]] });
+  const juan = await cliente({ nombre: 'Juan Pérez', doc: '73145662', tel: '3001112233', items: [['CAN-001', 1, 210000, 'Cancha 1 · 18:00–19:30'], ['BAR-012', 2], ['BAR-001', 3]], pagos: [['nequi', 30000]] });
   await cliente({ nombre: 'Laura Gómez', items: [['BAR-021', 2], ['CAF-012', 1]] });
   const lineaCancha = juan.items.find((i) => i.nombre.startsWith('Cancha 1'));
   const laura = (await rpc('bpos_estado')).cuentas.find((c) => c.nombre === 'Laura Gómez');
   await rpc('bpos_dividir_item', { p_item: lineaCancha.id, p_partes: [{ cuenta_id: laura.id, monto: 70000 }, { nombre: 'Pedro Ruiz', monto: 70000 }] });
   await cliente({ nombre: 'Mesa de los martes', items: [['BAR-002', 8], ['CAF-011', 6]] });
+  // Historial de cancelaciones: una pre-cuenta cancelada sin pagar y un producto quitado con motivo.
+  const mesa3 = await cliente({ nombre: 'Mesa 3', items: [['BAR-001', 2], ['CAF-010', 1]] });
+  await rpc('bpos_anular_cuenta', { p_cuenta: mesa3.id, p_motivo: 'Los clientes se fueron antes de que les sirvieran' });
+  await comoUsuario(admin.id);
+  const lauraCuenta = (await rpc('bpos_estado')).cuentas.find((c) => c.nombre === 'Laura Gómez');
+  const linea = lauraCuenta.items.find((i) => Number(i.cantidad) > 1 && i.importe_manual == null);
+  if (linea) await rpc('bpos_cantidad_item', { p_item: linea.id, p_cantidad: Number(linea.cantidad) - 1, p_motivo: 'Se derramó una al servirla' });
 }
 
 export async function crearBackendDemo(onProgreso = () => {}) {
@@ -72,6 +113,7 @@ export async function crearBackendDemo(onProgreso = () => {}) {
   if (nueva || leer('bahia-pos-demo-version') !== VERSION) {
     onProgreso('Creando tablas y funciones…');
     await prepararEsquema(db, { shimSql, schemaSql });
+    await crearPadelManagerDemo(db);
     guardar('bahia-pos-demo-version', VERSION);
   }
   if (nueva) {

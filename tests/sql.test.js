@@ -488,3 +488,226 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   const lista = await rpc('bpos_cuentas_cerradas', { p_turno: (await rpc('bpos_estado')).turno.id });
   assert.ok(lista.some((x) => x.fe_numero === 'FV-1-881'));
 });
+
+// ---------- v5: historial de cancelaciones ----------
+async function cuentaCon(rpc, nombre, productos) {
+  const cat = await rpc('bpos_catalogo');
+  const prod = (codigo) => cat.productos.find((p) => p.codigo === codigo);
+  let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre });
+  for (const [codigo, q] of productos) c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: prod(codigo).id, p_cantidad: q });
+  return c;
+}
+
+test('cancelar una pre-cuenta sin pagar pide motivo, guarda lo que tenía y sale en el cierre de caja', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rpc('bpos_abrir_turno', { p_base: 100000 });
+  const c = await cuentaCon(rpc, 'Mesa del fondo', [['BAR-001', 3], ['CAF-002', 2]]);
+  await rechaza(rpc('bpos_anular_cuenta', { p_cuenta: c.id, p_motivo: 'se fue' }), /mínimo 10 letras/);
+  const an = await rpc('bpos_anular_cuenta', { p_cuenta: c.id, p_motivo: '  El cliente se fue sin consumir nada ' });
+  assert.equal(an.estado, 'anulada');
+
+  const r = await rpc('bpos_turno_resumen');
+  assert.equal(r.cancelaciones.length, 1);
+  const x = r.cancelaciones[0];
+  assert.equal(x.tipo, 'precuenta');
+  assert.equal(x.cuenta, 'Mesa del fondo');
+  assert.equal(x.valor, c.total);
+  assert.equal(x.motivo, 'El cliente se fue sin consumir nada');
+  assert.equal(x.por, 'Caja bar');
+  assert.deepEqual(x.items.map((i) => [i.nombre, Number(i.cantidad)]), c.items.map((i) => [i.nombre, Number(i.cantidad)]));
+  assert.deepEqual(r.cancelaciones_resumen.precuenta, { n: 1, valor: c.total });
+
+  // El cierre guarda el historial de la caja
+  const cierre = await rpc('bpos_cerrar_turno', { p_contado: 100000 });
+  assert.equal(cierre.cancelaciones.length, 1);
+  assert.equal(cierre.cancelaciones_resumen.precuenta.n, 1);
+
+  // El historial por fechas o por caja es del administrador
+  await rechaza(rpc('bpos_cancelaciones', { p_turno: cierre.id }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const h = await rpc('bpos_cancelaciones', { p_turno: cierre.id });
+  assert.equal(h.length, 1);
+  assert.equal(h[0].caja, cierre.numero);
+  const rep = await rpc('bpos_reporte', { p_turno: cierre.id });
+  assert.deepEqual(rep.cancelaciones.precuenta, { n: 1, valor: c.total });
+});
+
+test('quitar productos de una pre-cuenta pide motivo, salvo corregir un toque de hace menos de 2 minutos', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  let c = await cuentaCon(rpc, 'Pedro', [['BAR-001', 1]]);
+  const cat = await rpc('bpos_catalogo');
+  const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
+
+  // Toque equivocado: se quita de una sin motivo y no va al historial
+  c = await rpc('bpos_quitar_item', { p_item: c.items[0].id });
+  assert.equal(c.items.length, 0);
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
+  c = await rpc('bpos_cantidad_item', { p_item: c.items[0].id, p_cantidad: 1 });
+  assert.equal(Number(c.items[0].cantidad), 1);
+  assert.equal((await rpc('bpos_turno_resumen')).cancelaciones.length, 0);
+
+  // Lo que se agregó hace rato sí pide motivo
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 4 }); // 5 en total
+  await db.query(`update public.bpos_items set tocado_en = now() - interval '10 minutes'`);
+  const linea = c.items[0].id;
+  await rechaza(rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4 }), /motivo para quitar/);
+  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4, p_motivo: 'Se derramó una' });
+
+  // Sumar uno y quitar dos: solo el recién agregado sale sin motivo
+  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 5 });
+  c = await rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 4 });
+  await rechaza(rpc('bpos_cantidad_item', { p_item: linea, p_cantidad: 3 }), /motivo para quitar/);
+
+  // Otro usuario no puede "corregir" lo que agregó el cajero
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cat.productos.find((p) => p.codigo === 'CAF-002').id });
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_quitar_item', { p_item: c.items.at(-1).id }), /motivo para quitar/);
+  c = await rpc('bpos_quitar_item', { p_item: c.items.at(-1).id, p_motivo: 'Lo pidió otra mesa' });
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_quitar_item', { p_item: linea, p_motivo: 'no' }), /motivo para quitar/);
+  c = await rpc('bpos_quitar_item', { p_item: linea, p_motivo: 'Cerveza caliente, la devolvió' });
+
+  const r = await rpc('bpos_turno_resumen');
+  assert.deepEqual(r.cancelaciones.map((x) => [x.tipo, x.valor, x.motivo, x.por]), [
+    ['producto', 8000, 'Se derramó una', 'Caja bar'],
+    ['producto', cat.productos.find((p) => p.codigo === 'CAF-002').precio, 'Lo pidió otra mesa', 'David'],
+    ['producto', 4 * 8000, 'Cerveza caliente, la devolvió', 'Caja bar'],
+  ]);
+  assert.equal(r.cancelaciones_resumen.producto.n, 3);
+});
+
+test('lo que se cancela con la caja cerrada entra en el cierre de la siguiente caja', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  const c = await cuentaCon(rpc, 'Madrugada', [['BAR-001', 2]]);
+  await rpc('bpos_anular_cuenta', { p_cuenta: c.id, p_motivo: 'Cuenta repetida por error' });
+  const t = await rpc('bpos_abrir_turno', { p_base: 50000 });
+  assert.equal(t.cancelaciones.length, 1);
+  assert.equal(t.cancelaciones[0].cuenta, 'Madrugada');
+  assert.equal(t.cancelaciones[0].valor, 16000);
+});
+
+// ---------- v5: clientes ----------
+test('clientes: se crean sin duplicar, se buscan y quedan ligados a lo que se factura', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  const laura = await rpc('bpos_guardar_cliente', { p: {
+    nombre: ' Laura ', apellido: 'Gómez  Díaz', documento: '1.047.382.910', telefono: '300 123 4567',
+    email: 'Laura@Correo.com', fecha_nacimiento: '1990-05-12' } });
+  assert.equal(laura.nombre_completo, 'Laura Gómez Díaz');
+  assert.equal(laura.documento, '1047382910');
+  assert.equal(laura.telefono, '573001234567');
+  assert.equal(laura.email, 'laura@correo.com');
+  assert.equal(laura.existia, false);
+
+  // Mismo teléfono = mismo cliente; al facturar solo completa
+  const otra = await rpc('bpos_guardar_cliente', { p: { nombre: 'Laura', telefono: '+57 300-123-4567', completar: true } });
+  assert.equal(otra.id, laura.id);
+  assert.equal(otra.existia, true);
+  assert.equal(otra.documento, '1047382910');
+  assert.equal(otra.fecha_nacimiento, '1990-05-12');
+
+  const pedro = await rpc('bpos_guardar_cliente', { p: { nombre: 'Pedro', apellido: 'Ruiz', telefono: '3015550000' } });
+  await rechaza(rpc('bpos_guardar_cliente', { p: { id: pedro.id, nombre: 'Pedro', documento: '1047382910' } }), /ya es de otro cliente/);
+  await rechaza(rpc('bpos_guardar_cliente', { p: { nombre: 'X', email: 'malo@' } }), /correo/);
+  await rechaza(rpc('bpos_guardar_cliente', { p: { nombre: 'X', fecha_nacimiento: '2999-01-01' } }), /nacimiento/);
+  await rechaza(rpc('bpos_guardar_cliente', { p: { nombre: 'X', telefono: '12' } }), /teléfono/);
+  await rechaza(rpc('bpos_guardar_cliente', { p: { nombre: '  ' } }), /nombre/);
+
+  // Búsqueda sin tildes, por teléfono o por cédula
+  assert.equal((await rpc('bpos_clientes_buscar', { p_q: 'laura gomez' }))[0].id, laura.id);
+  assert.equal((await rpc('bpos_clientes_buscar', { p_q: '1234567' }))[0].id, laura.id);
+  assert.equal((await rpc('bpos_clientes_buscar', { p_q: '104738' }))[0].id, laura.id);
+  assert.deepEqual(await rpc('bpos_clientes_buscar', { p_q: 'zzz' }), []);
+
+  // Cuenta del cliente: nombre, documento y correo salen de la base
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  const cat = await rpc('bpos_catalogo');
+  let c = await rpc('bpos_abrir_cuenta', { p_cliente: laura.id });
+  assert.equal(c.nombre, 'Laura Gómez Díaz');
+  assert.equal(c.cliente_doc, '1047382910');
+  assert.equal(c.cliente.id, laura.id);
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cat.productos.find((p) => p.codigo === 'BAR-001').id, p_cantidad: 2 });
+  c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'nequi', p_monto: c.saldo });
+  c = await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  assert.equal(c.cliente_nombre, 'Laura Gómez Díaz');
+  assert.equal(c.cliente_email, 'laura@correo.com');
+
+  // Al facturar a un cliente elegido en el cobro
+  let c2 = await rpc('bpos_abrir_cuenta', {});
+  c2 = await rpc('bpos_agregar_item', { p_cuenta: c2.id, p_producto: cat.productos.find((p) => p.codigo === 'BAR-001').id });
+  c2 = await rpc('bpos_pagar', { p_cuenta: c2.id, p_metodo: 'efectivo', p_monto: c2.saldo });
+  c2 = await rpc('bpos_cerrar_cuenta', { p_cuenta: c2.id, p_cliente: pedro.id });
+  assert.equal(c2.cliente_nombre, 'Pedro Ruiz');
+  assert.equal(c2.cliente_id, pedro.id);
+
+  const lista = await rpc('bpos_clientes');
+  const l = lista.clientes.find((x) => x.id === laura.id);
+  assert.equal(l.pos_compras, 1);
+  assert.equal(l.pos_total, 16000);
+  assert.equal(lista.clientes.find((x) => x.id === pedro.id).pos_total, 8000);
+
+  // Editar la cuenta sin cliente lo desliga
+  let c3 = await rpc('bpos_abrir_cuenta', { p_cliente: pedro.id });
+  c3 = await rpc('bpos_editar_cuenta', { p_cuenta: c3.id, p_nombre: 'Pedro y amigos' });
+  assert.equal(c3.cliente_id, null);
+});
+
+test('importa clientes del Padel Manager (directorio y reservas pagadas) sin duplicar ni pisar lo del POS', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_clientes_importar_pm'), /No encontré la base del Padel Manager/);
+
+  await db.exec(`create table public.kv (key text primary key, value text, updated_at timestamptz default now(), version int default 1)`);
+  const slot = (o) => ({ bookingType: 'cancha', ...o });
+  const g1 = slot({ groupId: 'g1', name: 'Ana Ruiz', phone: '3001112222', price: 210000, paidAmount: 210000, paymentStatus: 'paid' });
+  await db.query('insert into public.kv (key, value) values ($1, $2), ($3, $4), ($5, $6), ($7, $8)', [
+    'clientes-directorio', JSON.stringify([
+      { nombre: 'Ana', apellido: 'Ruiz', phone: '+57 300 111 2222', email: 'ana@x.co' },
+      { nombre: 'Carlos', apellido: 'Vélez', phone: '573002223333', email: '' },
+      { nombre: 'Sin', apellido: 'Teléfono', phone: '', email: 's@x.co' },
+    ]),
+    'cancha:2026-01-10', JSON.stringify({
+      '18:00|Cancha 1': g1, '18:30|Cancha 1': g1, '19:00|Cancha 1': g1,
+      '07:00|Cancha 2': slot({ groupId: 'g2', name: 'Pedro Pablo León', phone: '3009998888', price: 150000, paymentStatus: 'paid' }),
+      '08:00|Cancha 2': slot({ groupId: 'g3', bookingType: 'bloqueo', name: 'Mantenimiento', phone: '3110000000', price: 0 }),
+    }),
+    'cancha:2099-01-01', JSON.stringify({ '10:00|Cancha 1': slot({ groupId: 'g4', bookingType: 'clase', name: 'Ana Ruiz', phone: '3001112222', price: 100000 }) }),
+    'cancha:2026-01-11', '{roto',
+  ]);
+  // Ana ya estaba en el POS con otro nombre y su cédula
+  await rpc('bpos_guardar_cliente', { p: { nombre: 'Ana María', documento: '22333444', telefono: '3001112222' } });
+
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_clientes_importar_pm'), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const r = await rpc('bpos_clientes_importar_pm');
+  assert.equal(r.nuevos, 2);
+  assert.equal(r.actualizados, 1);
+  assert.equal(r.directorio, 2);
+  assert.equal(r.solo_reservas, 1);
+  assert.equal(r.total, 3);
+
+  const { clientes, importacion } = await rpc('bpos_clientes');
+  assert.equal(importacion.nuevos, 2);
+  const por = (tel) => clientes.find((k) => k.telefono === tel);
+  const ana = por('573001112222');
+  assert.equal(ana.nombre, 'Ana María', 'no pisa el nombre del POS');
+  assert.equal(ana.apellido, 'Ruiz');
+  assert.equal(ana.documento, '22333444');
+  assert.equal(ana.email, 'ana@x.co');
+  assert.equal(ana.pm_reservas, 1, 'la reserva de 3 bloques cuenta una vez y la futura no');
+  assert.equal(ana.pm_facturado, 210000);
+  assert.equal(ana.pm_ultima, '2026-01-10');
+  const pedro = por('573009998888');
+  assert.deepEqual([pedro.nombre, pedro.apellido, pedro.origen, pedro.pm_facturado], ['Pedro', 'Pablo León', 'reserva', 150000]);
+  assert.equal(por('573002223333').origen, 'padel_manager');
+  assert.equal(por('573110000000'), undefined, 'los bloqueos no son clientes');
+
+  const r2 = await rpc('bpos_clientes_importar_pm');
+  assert.equal(r2.nuevos, 0);
+  assert.equal(r2.actualizados, 3);
+});

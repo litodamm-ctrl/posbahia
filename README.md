@@ -6,8 +6,10 @@ Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería,
 
 ## Qué hace
 
-- **Una pestaña por cliente**: cada cuenta abierta lleva el nombre propio del cliente (no “Cancha 1”), con cédula/NIT opcional y autocompletado de clientes anteriores. No se pueden abrir dos cuentas con el mismo nombre. **Venta rápida** crea una cuenta de mostrador sin nombre.
-- **Una sola pre-cuenta por cliente**: todo lo que consume queda en una sola lista (los productos iguales se suman en la misma línea), se imprime cuando quieras y al final se **factura y cobra** todo junto. El comprobante sale a nombre del cliente con las líneas consolidadas. Quitar un producto queda registrado con motivo y usuario.
+- **Una pestaña por cliente**: cada cuenta abierta lleva el nombre propio del cliente (no “Cancha 1”), buscado en la base de clientes por nombre, teléfono o cédula (o escrito a mano). No se pueden abrir dos cuentas con el mismo nombre. **Venta rápida** crea una cuenta de mostrador sin nombre.
+- **Una sola pre-cuenta por cliente**: todo lo que consume queda en una sola lista (los productos iguales se suman en la misma línea), se imprime cuando quieras y al final se **factura y cobra** todo junto. El comprobante sale a nombre del cliente con las líneas consolidadas.
+- **Historial de cancelaciones**: cancelar una pre-cuenta sin pagar pide un comentario (mínimo 10 letras) y queda guardado con lo que tenía, el valor, quién, cuándo y en qué caja. Quitar productos o bajar cantidades también pide motivo (con motivos de un toque) y va al historial; corregir un toque equivocado de hace menos de 2 minutos no lo pide. Todo sale en **Caja**, en el **cierre impreso** y en **Reportes → Historial de cancelaciones** (exportable). Si la caja está cerrada, la cancelación entra en la siguiente caja que se abra. Nadie puede borrar ni editar el historial.
+- **Base de clientes** (pestaña Clientes): nombre, apellido, cédula/NIT, fecha de nacimiento, teléfono y correo. Se llena desde el **Padel Manager** (directorio de clientes y lo pagado en reservas) y con los datos que se toman al **facturar**: al cobrar se busca o se completa el cliente, y con cédula, teléfono o correo queda guardado (sin duplicar: mismo documento o teléfono = mismo cliente). Muestra lo facturado en el POS y en reservas, la última visita, quién cumple años este mes, y se exporta a CSV.
 - **Cambiar o dividir valores**: en cada línea, **Valor** cambia su valor (bajarlo pide motivo y queda en el reporte de control) y **Dividir** reparte el valor entre la pre-cuenta de este cliente y las de otros clientes (con cuenta abierta o nuevos), por partes iguales o a mano. Ejemplo: cancha de $210.000 entre 3 jugadores → $70.000 en la pre-cuenta de cada uno. Al agregar una cancha se puede marcar «Repartir el valor entre varios clientes». El inventario se reparte en proporción, así un tubo de bolas compartido descuenta exactamente 1.
 - **Canchas por franja**: eliges cancha, hora y duración (1 h, 1 h 30 por defecto, 2 h) y el precio sale de las franjas: $100.000 (06:00–11:00 y 15:00–17:00), $80.000 (11:00–15:00), $140.000 (17:00 en adelante), por bloques de 30 min. Se puede ajustar el precio.
 - **Dividir**: pasar productos (o parte de una línea) a otra cuenta, o dividir el saldo en partes iguales con pagos mixtos (Nequi, tarjeta, efectivo…).
@@ -15,7 +17,7 @@ Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería,
 - **Caja que no se cierra sola**: puede pasar de la medianoche y sigue abierta hasta que la cierres. Para los reportes, el día cambia a las 06:00 (configurable): lo vendido de madrugada cuenta para la noche anterior. También hay reportes **por caja**.
 - **Cierre en una pantalla**: lo que debe haber por medio de pago, conteo del efectivo por billetes y monedas (o el total), diferencia al instante, y opción de dejar la base y abrir la siguiente caja en el mismo paso. Imprime el cierre con el conteo y el efectivo a retirar.
 - **Inventario**: stock que baja al cerrar cada cuenta, entradas de compra con costo, conteos físicos, kardex por producto, alertas de stock bajo, importación desde Siigo/CSV y exportación.
-- **Reportes** (administrador): ventas por área (bar, cafetería, canchas, pro shop), por medio de pago, por categoría, por hora, top de productos, impuestos incluidos, anulaciones, y detalle CSV.
+- **Reportes** (administrador): ventas por área (bar, cafetería, canchas, pro shop), por medio de pago, por categoría, por hora, top de productos, impuestos incluidos, control (pre-cuentas canceladas, productos quitados, valores bajados, comprobantes anulados), historial de cancelaciones y detalle CSV.
 - **Ticket térmico** de 80 o 58 mm: pre-cuenta, estado de cuenta (con propina sugerida), comprobante y cierre de caja.
 - **Roles**: cajero y administrador. Varias pantallas a la vez (tablet en la barra, PC en caja): se sincronizan cada 5 segundos.
 - **Usuarios desde la app**: el administrador crea usuarios y restablece claves en Ajustes; cada quien cambia su clave tocando su nombre arriba.
@@ -63,6 +65,7 @@ Sin esas variables la app arranca en **modo demo** (Postgres dentro del navegado
 - **Productos**: en Siigo exporta el listado de productos a Excel, guárdalo como **CSV UTF-8** y súbelo en **Inventario → Importar desde Siigo / CSV**. Reconoce código, nombre, grupo/categoría, precio, impuesto, % y existencias. Los productos de bar y cafetería que trae el esquema son de ejemplo: desactívalos o reemplázalos.
 - **Impuestos**: el esquema sugiere INC 8 % para bar y cafetería e IVA 19 % para canchas, clases y pro shop. **Confírmalo con tu contador** y ajústalo producto por producto.
 - **Stock**: arranca en 0. Haz un conteo (Inventario → Conteo) de lo que controla inventario.
+- **Clientes** (administrador): **Clientes → Traer del Padel Manager**. Lee el directorio y las reservas del Padel Manager (tabla `kv` del mismo proyecto de Supabase) y se puede repetir cuando quieras: no duplica y no pisa lo editado en el POS. El Padel Manager no guarda fecha de nacimiento: se pide al facturar o se edita en Clientes.
 - **Ajustes** (administrador): NIT y datos del ticket, tarifas de cancha, propina sugerida, tope de descuento del cajero, ancho del papel y hora en que cambia el día para los reportes.
 
 ## Impresora térmica
@@ -77,12 +80,12 @@ El ticket se imprime desde el navegador. En el PC de caja:
 ## Uso diario
 
 1. **Caja → Abrir caja** con la base.
-2. **Venta → + Cliente**: escribe el nombre del cliente y se abre su pestaña con su pre-cuenta. Agrega productos o **Cancha**.
+2. **Venta → + Cliente**: busca al cliente (nombre, teléfono o cédula) o escribe su nombre, y se abre su pestaña con su pre-cuenta. Agrega productos o **Cancha**.
 3. Si un valor se comparte (la cancha, una botella), usa **Dividir** en esa línea y elige los clientes. **Imprimir pre-cuenta** cuando el cliente la pida. Se pueden hacer abonos en cualquier momento.
-4. **Facturar y cobrar**: registra uno o varios pagos; con saldo en cero, **Facturar y cerrar cuenta** (descuenta inventario, asigna número e imprime a nombre del cliente). Anota el número de la factura de Siigo si ya la sacaste.
+4. **Facturar y cobrar**: registra uno o varios pagos; con saldo en cero, completa los datos del cliente (quedan en la base) y **Facturar y cerrar cuenta** (descuenta inventario, asigna número e imprime a nombre del cliente). Anota el número de la factura de Siigo si ya la sacaste.
 5. Al final del turno, a la hora que sea: **Caja → Cerrar caja**, cuenta los billetes y cierra. Las cuentas abiertas pasan a la siguiente caja.
 
-Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
+Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe por qué. Queda en el historial y en el cierre. Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
 
 ## Facturación electrónica (Siigo)
 

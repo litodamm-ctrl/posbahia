@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg, PedirTexto } from './comun.jsx';
 import { pesos, num, hora, minutosDesde, duracion, metodoNombre } from '../lib/format.js';
 import { horarios, horaSugerida, precioCancha } from '../lib/canchas.js';
+import { BuscarCliente, FichaCliente, CamposCliente, nombreCliente, partirNombre, clienteEditable, correoValido, telVisible } from './Clientes.jsx';
+
+const MOTIVOS_QUITAR = ['Lo marcaron por error', 'El cliente no lo quiso', 'Se derramó o se dañó', 'Producto agotado', 'Se cobró en otra cuenta'];
 
 /* ------------------------------------------------------------------ */
 /* Venta: una pestaña por cliente con cuenta abierta                    */
@@ -93,21 +96,17 @@ function Resumen({ onSel, onNueva, onRapida }) {
 function NuevaCuenta({ onCerrar, onLista }) {
   const { estado, llamar, ponerCuenta, setCuentaSel } = usePos();
   const [nombre, setNombre] = useState('');
+  const [cliente, setCliente] = useState(null);
   const [doc, setDoc] = useState('');
   const [notas, setNotas] = useState('');
-  const [recientes, setRecientes] = useState([]);
-  useEffect(() => { llamar('bpos_clientes_recientes', {}, { silencioso: true }).then(setRecientes).catch(() => {}); }, [llamar]);
   const limpio = nombre.trim().replace(/\s+/g, ' ');
-  const yaAbierta = estado.cuentas.find((c) => c.nombre.toLowerCase() === limpio.toLowerCase());
-  const elegirReciente = (v) => {
-    setNombre(v);
-    const r = recientes.find((x) => x.nombre === v);
-    if (r?.doc && !doc) setDoc(r.doc);
-  };
+  const yaAbierta = estado.cuentas.find((c) => c.nombre.toLowerCase() === limpio.toLowerCase()
+    || (cliente && c.cliente_id === cliente.id));
+  const elegir = (k) => { setCliente(k); setNombre(nombreCliente(k)); setDoc(k.documento || ''); };
   const crear = async () => {
     if (!limpio) return;
     if (yaAbierta) { setCuentaSel(yaAbierta.id); onCerrar(); return; }
-    const c = await llamar('bpos_abrir_cuenta', { p_nombre: limpio, p_doc: doc || null, p_notas: notas || null });
+    const c = await llamar('bpos_abrir_cuenta', { p_nombre: limpio, p_doc: doc || null, p_notas: notas || null, p_cliente: cliente?.id ?? null });
     ponerCuenta(c); onLista(c);
   };
   return (
@@ -115,14 +114,15 @@ function NuevaCuenta({ onCerrar, onLista }) {
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       <button className="btn primario" disabled={!limpio} onClick={() => crear().catch(() => {})}>{yaAbierta ? 'Ir a su cuenta' : 'Abrir cuenta'}</button>
     </>}>
-      <Campo etiqueta="Nombre del cliente">
-        <input value={nombre} onChange={(e) => elegirReciente(e.target.value)} list="clientes-recientes" maxLength={80}
-          placeholder="Ej. Juan Pérez" autoComplete="off" onKeyDown={(e) => e.key === 'Enter' && crear().catch(() => {})} />
-        <datalist id="clientes-recientes">{recientes.map((r) => <option key={r.nombre} value={r.nombre} />)}</datalist>
-      </Campo>
+      <BuscarCliente etiqueta="Cliente" valor={nombre} autoFocus placeholder="Busca en la base o escribe el nombre"
+        onCambio={(t) => { setNombre(t); if (cliente && t.trim() !== nombreCliente(cliente)) setCliente(null); }}
+        onElegir={elegir} onEnter={() => crear().catch(() => {})} />
+      {cliente
+        ? <FichaCliente k={cliente} textoQuitar="Quitar" onQuitar={() => { setCliente(null); setDoc(''); }} />
+        : limpio && <div className="peq suave">No está en la base de clientes: sus datos (cédula, teléfono, correo, nacimiento) se piden al facturar.</div>}
       {yaAbierta && <div className="etiqueta ambar" style={{ whiteSpace: 'normal' }}>{yaAbierta.nombre} ya tiene una cuenta abierta ({pesos(yaAbierta.saldo)}).</div>}
       <div className="rejilla2">
-        <Campo etiqueta="Cédula o NIT (para la factura, opcional)"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} inputMode="numeric" /></Campo>
+        {!cliente && <Campo etiqueta="Cédula o NIT (opcional)"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} inputMode="numeric" /></Campo>}
         <Campo etiqueta="Nota (opcional)"><input value={notas} onChange={(e) => setNotas(e.target.value)} maxLength={120} placeholder="Ej. reserva 6 pm, cancha 1" /></Campo>
       </div>
     </Modal>
@@ -133,7 +133,7 @@ function NuevaCuenta({ onCerrar, onLista }) {
 /* Cuenta del cliente: catálogo + pre-cuentas                           */
 /* ------------------------------------------------------------------ */
 function CuentaView({ cuenta, onCerrada }) {
-  const { catalogo, llamar, ponerCuenta, avisar, imprimir } = usePos();
+  const { estado, catalogo, llamar, ponerCuenta, avisar, imprimir } = usePos();
   const [modal, setModal] = useState(null);
   const cola = useRef(Promise.resolve());
   const ticketRef = useRef(null);
@@ -146,9 +146,17 @@ function CuentaView({ cuenta, onCerrada }) {
       try { ponerCuenta(await llamar('bpos_agregar_item', { p_cuenta: cuenta.id, p_producto: p.id, p_cantidad: 1 })); } catch { /* aviso ya mostrado */ }
     });
   };
+  // Quitar o bajar la cantidad: si es corregir un toque de hace menos de 2 minutos pasa de una;
+  // si no, el servidor pide el motivo y queda en el historial de cancelaciones.
+  const pideMotivo = (e) => /motivo para quitar/.test(e?.message || '');
+  const quitar = async (item) => {
+    try { ponerCuenta(await llamar('bpos_quitar_item', { p_item: item.id }, { silencioso: true })); }
+    catch (e) { if (pideMotivo(e)) setModal({ tipo: 'quitar', item }); else avisar(e.message, 'error'); }
+  };
   const cambiarCantidad = async (item, q) => {
-    if (q <= 0) return setModal({ tipo: 'quitar', item });
-    try { ponerCuenta(await llamar('bpos_cantidad_item', { p_item: item.id, p_cantidad: q })); } catch { /* aviso */ }
+    if (q <= 0) return quitar(item);
+    try { ponerCuenta(await llamar('bpos_cantidad_item', { p_item: item.id, p_cantidad: q }, { silencioso: true })); }
+    catch (e) { if (pideMotivo(e)) setModal({ tipo: 'reducir', item, q }); else avisar(e.message, 'error'); }
   };
   const imprimirPre = async () => { await cola.current; imprimir({ tipo: 'precuenta', datos: cuenta }); };
 
@@ -156,6 +164,7 @@ function CuentaView({ cuenta, onCerrada }) {
     <>
       <div className="cab-cuenta">
         <h2>{cuenta.nombre}</h2>
+        {cuenta.cliente && <span className="etiqueta verde" title="Cliente de la base">{telVisible(cuenta.cliente.telefono) || 'Cliente registrado'}</span>}
         {cuenta.cliente_doc && <span className="etiqueta">CC/NIT {cuenta.cliente_doc}</span>}
         <span className="peq suave">Abierta {hora(cuenta.abierta_en)} por {cuenta.abierta_por}{cuenta.notas ? ` · ${cuenta.notas}` : ''}</span>
         <button className="btn chico fantasma" onClick={() => setModal({ tipo: 'editar' })}>Editar</button>
@@ -197,7 +206,7 @@ function CuentaView({ cuenta, onCerrada }) {
                     <div className="fila linea-acc">
                       <button className="btn chico fantasma" onClick={() => setModal({ tipo: 'valor', item: i })}>Valor</button>
                       <button className="btn chico fantasma" onClick={() => setModal({ tipo: 'dividir', item: i })}>Dividir</button>
-                      <button className="btn chico fantasma peligro" onClick={() => setModal({ tipo: 'quitar', item: i })}>Quitar</button>
+                      <button className="btn chico fantasma peligro" onClick={() => quitar(i)}>Quitar</button>
                     </div>
                   </div>
                 );
@@ -220,7 +229,7 @@ function CuentaView({ cuenta, onCerrada }) {
               <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'mover' })}>Pasar a otro</button>
               <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'descuento' })}>Descuento</button>
               <button className="btn" disabled={!cuenta.items.length} onClick={() => setModal({ tipo: 'propina' })}>Propina</button>
-              <button className="btn peligro" onClick={() => setModal({ tipo: 'anular' })}>Anular</button>
+              <button className="btn peligro" onClick={() => setModal({ tipo: 'anular' })}>Cancelar cuenta</button>
             </div>
           </div>
         </div>
@@ -244,15 +253,35 @@ function CuentaView({ cuenta, onCerrada }) {
       {modal?.tipo === 'valor' && <ValorModal item={modal.item} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'dividir' && <DividirModal cuenta={cuenta} item={modal.item} onCerrar={() => setModal(null)} />}
       {modal?.tipo === 'quitar' && (
-        <PedirTexto titulo={`Quitar ${modal.item.nombre}`} mensaje="Queda registrado quién lo quitó y por qué." boton="Quitar" peligro
+        <PedirTexto titulo={`Quitar ${modal.item.nombre}`} boton={`Quitar ${pesos(modal.item.importe)}`} peligro minimo={5} sugerencias={MOTIVOS_QUITAR}
+          mensaje="Sale de la pre-cuenta sin pagarse: queda en el historial de cancelaciones y en el cierre de caja con tu nombre y el motivo."
           onCerrar={() => setModal(null)}
           onAceptar={async (m) => ponerCuenta(await llamar('bpos_quitar_item', { p_item: modal.item.id, p_motivo: m }))} />
       )}
-      {modal?.tipo === 'anular' && (
-        <PedirTexto titulo={`Anular la cuenta de ${cuenta.nombre}`} boton="Anular cuenta" peligro
-          mensaje={cuenta.items.length ? 'La cuenta tiene productos. Se anulará completa y quedará en el registro.' : 'La cuenta está vacía.'}
+      {modal?.tipo === 'reducir' && (
+        <PedirTexto titulo={`Quitar ${num(Number(modal.item.cantidad) - modal.q)} ${modal.item.nombre}`} peligro minimo={5} sugerencias={MOTIVOS_QUITAR}
+          boton={`Quitar ${pesos(modal.item.precio * (Number(modal.item.cantidad) - modal.q))}`}
+          mensaje="Sale de la pre-cuenta sin pagarse: queda en el historial de cancelaciones y en el cierre de caja con tu nombre y el motivo."
           onCerrar={() => setModal(null)}
-          onAceptar={async (m) => { ponerCuenta(await llamar('bpos_anular_cuenta', { p_cuenta: cuenta.id, p_motivo: m })); avisar('Cuenta anulada'); onCerrada(); }} />
+          onAceptar={async (m) => ponerCuenta(await llamar('bpos_cantidad_item', { p_item: modal.item.id, p_cantidad: modal.q, p_motivo: m }))} />
+      )}
+      {modal?.tipo === 'anular' && (
+        <PedirTexto titulo={`Cancelar la pre-cuenta de ${cuenta.nombre}`} boton="Cancelar pre-cuenta" peligro minimo={10} multilinea
+          etiqueta="¿Por qué se cancela sin pagar?" placeholder="Ej. el cliente se fue sin consumir; cuenta abierta dos veces"
+          mensaje={`Queda en el historial de cancelaciones con lo que tenía, tu nombre y la hora, y sale en el cierre de ${estado.turno ? `la caja ${estado.turno.numero}` : 'la próxima caja que se abra'}.`}
+          onCerrar={() => setModal(null)}
+          onAceptar={async (m) => { ponerCuenta(await llamar('bpos_anular_cuenta', { p_cuenta: cuenta.id, p_motivo: m })); avisar('Pre-cuenta cancelada y guardada en el historial'); onCerrada(); }}>
+          {cuenta.items.length > 0 ? (
+            <div className="tarjeta" style={{ boxShadow: 'none', display: 'grid', gap: 6 }}>
+              <ul className="cancel-items">
+                {cuenta.items.slice(0, 8).map((i) => <li key={i.id}>{num(i.cantidad)} × {i.nombre} <span className="suave">· {pesos(i.importe)}</span></li>)}
+                {cuenta.items.length > 8 && <li className="suave">y {cuenta.items.length - 8} más</li>}
+              </ul>
+              <div className="fila entre"><b>Valor que se cancela</b><b className="num">{pesos(cuenta.total)}</b></div>
+              {cuenta.pagado > 0 && <div className="peq alerta-txt">Tiene abonos por {pesos(cuenta.pagado)}: solo un administrador la puede cancelar y los abonos salen de la caja.</div>}
+            </div>
+          ) : <div className="peq suave">La pre-cuenta está vacía.</div>}
+        </PedirTexto>
       )}
     </>
   );
@@ -507,18 +536,22 @@ function PrecioLibre({ cuenta, producto, onCerrar }) {
 function EditarCuenta({ cuenta, onCerrar }) {
   const { llamar, ponerCuenta } = usePos();
   const [nombre, setNombre] = useState(cuenta.nombre);
+  const [cliente, setCliente] = useState(cuenta.cliente || null);
   const [doc, setDoc] = useState(cuenta.cliente_doc || '');
   const [notas, setNotas] = useState(cuenta.notas || '');
   const guardar = async () => {
-    ponerCuenta(await llamar('bpos_editar_cuenta', { p_cuenta: cuenta.id, p_nombre: nombre, p_doc: doc || null, p_notas: notas || null }));
+    ponerCuenta(await llamar('bpos_editar_cuenta', { p_cuenta: cuenta.id, p_nombre: nombre, p_doc: doc || null, p_notas: notas || null, p_cliente: cliente?.id ?? null }));
     onCerrar();
   };
   return (
-    <Modal titulo="Datos del cliente" onCerrar={onCerrar} pie={<>
+    <Modal titulo="Datos de la cuenta" onCerrar={onCerrar} pie={<>
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       <button className="btn primario" disabled={!nombre.trim()} onClick={() => guardar().catch(() => {})}>Guardar</button>
     </>}>
-      <Campo etiqueta="Nombre del cliente"><input value={nombre} onChange={(e) => setNombre(e.target.value)} maxLength={80} /></Campo>
+      <BuscarCliente etiqueta="Nombre del cliente" valor={nombre} placeholder="Busca en la base o escribe el nombre"
+        onCambio={(t) => { setNombre(t); if (cliente && t.trim() !== nombreCliente(cliente)) setCliente(null); }}
+        onElegir={(k) => { setCliente(k); setNombre(nombreCliente(k)); setDoc(k.documento || ''); }} />
+      {cliente && <FichaCliente k={cliente} textoQuitar="Quitar" onQuitar={() => setCliente(null)} />}
       <Campo etiqueta="Cédula o NIT"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} /></Campo>
       <Campo etiqueta="Nota"><textarea value={notas} onChange={(e) => setNotas(e.target.value)} maxLength={300} /></Campo>
     </Modal>
@@ -655,14 +688,18 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const [recibido, setRecibido] = useState('');
   const [ref, setRef] = useState('');
   const [partes, setPartes] = useState(1);
-  const [cliente, setCliente] = useState(/^Venta rápida/.test(cuenta.nombre) ? '' : cuenta.nombre);
-  const [doc, setDoc] = useState(cuenta.cliente_doc || '');
+  // Datos del cliente para la factura; con cédula, teléfono o correo queda en la base de clientes.
+  const [cli, setCli] = useState(() => (cuenta.cliente
+    ? clienteEditable(cuenta.cliente)
+    : { ...clienteEditable(null), ...(/^Venta rápida/.test(cuenta.nombre) ? {} : partirNombre(cuenta.nombre)),
+        documento: cuenta.cliente_doc || '', email: cuenta.cliente_email || '' }));
+  const [buscar, setBuscar] = useState('');
   const [factura, setFactura] = useState('');
-  const [email, setEmail] = useState(cuenta.cliente_email || '');
   const [ticket, setTicket] = useState(true);
   const [ocupado, setOcupado] = useState(false);
   const [enviando, setEnviando] = useState(false);
-  const emailOk = !email.trim() || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const emailOk = correoValido(cli.email);
+  const identificado = Boolean(cli.id || cli.documento.trim() || cli.telefono.trim() || cli.email.trim());
   const pctCfg = Number(config.propina_pct ?? 10);
   const base = cuenta.subtotal - cuenta.descuento;
 
@@ -699,9 +736,16 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const cerrar = async () => {
     setOcupado(true);
     try {
+      // Guarda o completa el cliente en la base (no se duplica: mismo documento o teléfono = mismo cliente).
+      let clienteId = cli.id || null;
+      if (cli.nombre.trim() && identificado) {
+        const k = await llamar('bpos_guardar_cliente', { p: { ...cli, id: clienteId, completar: true } });
+        clienteId = k.id;
+      }
       let c = await llamar('bpos_cerrar_cuenta', {
-        p_cuenta: cuenta.id, p_cliente_nombre: cliente.trim() || 'Consumidor final', p_cliente_doc: doc || null,
-        p_ref_factura: factura || null, p_cliente_email: email.trim() || null,
+        p_cuenta: cuenta.id, p_cliente_nombre: `${cli.nombre} ${cli.apellido}`.trim() || 'Consumidor final',
+        p_cliente_doc: cli.documento.trim() || null, p_ref_factura: factura || null,
+        p_cliente_email: cli.email.trim() || null, p_cliente: clienteId,
       });
       ponerCuenta(c);
       refrescarCatalogo().catch(() => {});
@@ -779,15 +823,17 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
                 ? 'Al cerrarla se crea la factura electrónica en Siigo y se envía a la DIAN.'
                 : 'Ciérrala para descontar inventario y sacar el comprobante.'}
             </div>
-            <div className="rejilla2">
-              <Campo etiqueta="Factura a nombre de"><input value={cliente} onChange={(e) => setCliente(e.target.value)} maxLength={80} placeholder="Consumidor final" /></Campo>
-              <Campo etiqueta="Cédula o NIT"><input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={30} placeholder={fe ? 'Vacío = consumidor final' : 'Opcional'} /></Campo>
+            <h3>Factura a nombre de</h3>
+            {cli.id
+              ? <FichaCliente k={cli} onQuitar={() => setCli(clienteEditable(null))} />
+              : <BuscarCliente valor={buscar} onCambio={setBuscar} placeholder="Buscar en la base de clientes (nombre, teléfono, cédula)"
+                  onElegir={(k) => { setCli(clienteEditable(k)); setBuscar(''); }} />}
+            <CamposCliente d={cli} set={setCli} docPlaceholder={fe ? 'Vacío = consumidor final' : 'Opcional'} />
+            <div className="peq suave">
+              {identificado ? 'Queda guardado en la base de clientes.' : 'Con cédula, teléfono o correo queda guardado en la base de clientes. Sin datos: consumidor final.'}
+              {fe && cli.email.trim() ? ' Siigo le envía la factura a ese correo.' : ''}
             </div>
-            {fe ? (
-              <Campo etiqueta="Correo para enviar la factura (opcional)">
-                <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} maxLength={120} placeholder="cliente@correo.com" />
-              </Campo>
-            ) : (
+            {!fe && (
               <Campo etiqueta="N° de factura o POS en Siigo (opcional)"><input value={factura} onChange={(e) => setFactura(e.target.value)} maxLength={40} placeholder="Para cuadrar con Siigo" /></Campo>
             )}
             {!emailOk && <div className="peq alerta-txt">Revisa el correo.</div>}

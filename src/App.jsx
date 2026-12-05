@@ -9,12 +9,20 @@ import Inventario from './ui/Inventario.jsx';
 import Reportes from './ui/Reportes.jsx';
 import Clientes from './ui/Clientes.jsx';
 import Ajustes from './ui/Ajustes.jsx';
+import Compras from './ui/Compras.jsx';
+import Facturacion from './ui/Facturacion.jsx';
+import Turnos from './ui/Turnos.jsx';
+import Gastos from './ui/Gastos.jsx';
 
 const VISTAS = [
   { id: 'venta', texto: 'Venta' },
   { id: 'caja', texto: 'Caja' },
+  { id: 'turnos', texto: 'Mi turno' },
   { id: 'clientes', texto: 'Clientes' },
   { id: 'inventario', texto: 'Inventario' },
+  { id: 'compras', texto: 'Compras', admin: true },
+  { id: 'gastos', texto: 'Gastos', admin: true },
+  { id: 'facturacion', texto: 'Facturación', admin: true },
   { id: 'reportes', texto: 'Reportes', admin: true },
   { id: 'ajustes', texto: 'Ajustes', admin: true },
 ];
@@ -257,8 +265,12 @@ function Pos({ backend, onSalir }) {
         <main className="contenido">
           {actual === 'venta' && <Venta />}
           {actual === 'caja' && <Caja />}
+          {actual === 'turnos' && <Turnos />}
+          {actual === 'gastos' && <Gastos />}
           {actual === 'clientes' && <Clientes />}
           {actual === 'inventario' && <Inventario />}
+          {actual === 'compras' && <Compras />}
+          {actual === 'facturacion' && <Facturacion />}
           {actual === 'reportes' && <Reportes />}
           {actual === 'ajustes' && <Ajustes />}
         </main>
@@ -276,3 +288,4 @@ function Pos({ backend, onSalir }) {
     </PosCtx.Provider>
   );
 }
+

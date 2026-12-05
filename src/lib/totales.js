@@ -14,3 +14,9 @@ export function impuestosIncluidos(items, descuento = 0) {
   }
   return [...grupos.values()].filter((g) => g.pct > 0).map((g) => ({ ...g, bruto: Math.round(g.bruto), valor: Math.round(g.valor) }));
 }
+
+// A registered card payment activates invoicing, including mixed payments.
+export function requiereFactura(pagos = []) {
+  return pagos.some(p => p.metodo === 'tarjeta' && !p.anulado && Number(p.monto) > 0);
+}
+

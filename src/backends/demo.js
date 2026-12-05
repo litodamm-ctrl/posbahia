@@ -5,7 +5,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
 
-const VERSION = 'demo-7';
+const VERSION = 'demo-8';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
 
 function guardar(clave, valor) { try { valor == null ? localStorage.removeItem(clave) : localStorage.setItem(clave, valor); } catch { /* sin almacenamiento */ } }
@@ -165,3 +165,4 @@ export async function crearBackendDemo(onProgreso = () => {}) {
     },
   };
 }
+

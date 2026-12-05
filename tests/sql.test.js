@@ -444,10 +444,10 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   await rechaza(rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: { activa: true } }), /tipo de documento/);
   await rpc('bpos_abrir_turno', { p_base: 0 });
 
-  const vender = async (nombre) => {
+  const vender = async (nombre, metodo = 'efectivo') => {
     let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre, p_doc: '1047382910' });
     c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
-    c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
+    c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: metodo, p_monto: c.saldo });
     return rpc('bpos_cerrar_cuenta', { p_cuenta: c.id, p_cliente_email: 'Juan@Correo.com ' });
   };
   let apagada = await vender('Con la FE apagada');
@@ -457,7 +457,7 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   const cfg = { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 5636 }, impuestos: { 'INC 8': 7081 } };
   await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: cfg });
   await comoUsuario(CAJERO.id);
-  const c = await vender('Juan Pérez');
+  const c = await vender('Juan Pérez', 'tarjeta');
   assert.equal(c.fe_estado, 'pendiente');
 
   // La función de Netlify (service_role) la toma y guarda el resultado
@@ -745,3 +745,4 @@ test('renombrar un usuario cambia con qué entra y su nombre, sin tocar la clave
   await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('tania', 'caja 3')`), /Usuario inválido/);
   await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('nadie', 'otro')`), /No existe el usuario/);
 });
+

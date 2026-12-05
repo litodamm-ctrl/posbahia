@@ -118,7 +118,7 @@ export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct, consumi
       {imp.length > 0 && (
         <div className="impuestos">
           <div>Impuestos incluidos:</div>
-          {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
+          {imp.map((g) => <R key={g.impuesto + g.pct} a={`${g.impuesto === 'INC' ? 'Impoconsumo' : g.impuesto} ${num(g.pct)}% s/ ${pesos(g.bruto - g.valor)}`} b={pesos(g.valor)} />)}
         </div>
       )}
       {cuenta.fe_cufe && <div className="cufe">CUFE: {cuenta.fe_cufe}</div>}
@@ -193,3 +193,4 @@ export function TicketCierre({ r, negocio, papel }) {
     </div>
   );
 }
+

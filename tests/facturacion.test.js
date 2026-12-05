@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { armarFactura, leerDocumento, digitoVerificacion, crearHandlerFacturacion, clienteSiigo, mensajeSiigo } from '../src/server/facturacion-core.js';
 
 const CFG = {
-  activa: true, documento_id: 24, vendedor_id: 629, consumidor_final: '222222222222', precios_con_impuesto: true,
+  proveedor: 'siigo', activa: true, documento_id: 24, vendedor_id: 629, consumidor_final: '222222222222', precios_con_impuesto: true,
   enviar_dian: true, enviar_correo: true, crear_clientes: true,
   impuestos: { 'INC 8': 7081, 'IVA 19': 13156 }, pagos: { efectivo: 5636, tarjeta: 5637, nequi: 5638 }, codigos_area: { canchas: 'SERV-CANCHA' },
 };
@@ -96,6 +96,7 @@ function simulacion({ rol = 'cajero', siigo = {}, tomar = tomada() } = {}) {
   const createClient = (url, key) => ({
     rpc: async (fn, args) => {
       llamadas.push(['rpc', key, fn]);
+      if (fn === 'bpos_catalogo') return { data: { config: { facturacion: tomar.config } } };
       if (fn === 'bpos_estado') return { data: { yo: { rol, user_id: 'u1' } } };
       if (fn === 'bpos__fe_tomar') return { data: tomar };
       if (fn === 'bpos__fe_resultado') { guardados.push(args); return { data: { id: args.p_cuenta, fe_estado: args.p_estado, fe_numero: args.p_numero ?? null, fe_error: args.p_error ?? null } }; }
@@ -173,3 +174,4 @@ test('catálogos solo para administrador y sin credenciales explica qué falta',
   assert.equal(j.vendedores[0].nombre, 'David M');
   assert.equal(j.impuestos[0].porcentaje, 19);
 });
+

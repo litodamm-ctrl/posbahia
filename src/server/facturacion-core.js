@@ -241,6 +241,11 @@ export function crearHandlerFacturacion({ env, createClient, fetchImpl = fetch }
       return json(200, { configurado: credenciales && Boolean(secreta), credenciales_siigo: credenciales, clave_supabase: Boolean(secreta) });
     }
     if (!credenciales) return json(501, { error: 'Faltan SIIGO_USERNAME y SIIGO_ACCESS_KEY (y SIIGO_PARTNER_ID) en las variables de Netlify.' });
+    const { data: catalogo } = await comoUsuario.rpc('bpos_catalogo');
+    const cfgProveedor = catalogo?.config?.facturacion || {};
+    if (body.accion === 'enviar' && (!cfgProveedor.activa || cfgProveedor.proveedor !== 'siigo')) {
+      return json(409, { error: 'La factura sigue pendiente: selecciona y conecta el proveedor en Facturación.' });
+    }
     const siigo = crearSiigo({ env, fetchImpl });
 
     try {
@@ -344,3 +349,4 @@ export function crearHandlerFacturacion({ env, createClient, fetchImpl = fetch }
     }
   };
 }
+

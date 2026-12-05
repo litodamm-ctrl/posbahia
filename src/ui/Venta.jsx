@@ -1,3 +1,5 @@
+import { requiereFactura, impuestosIncluidos } from '../lib/totales.js';
+import PagoMixto from './PagoMixto.jsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg, PedirTexto, Confirmar } from './comun.jsx';
 import { pesos, num, hora, minutosDesde, duracion, metodoNombre } from '../lib/format.js';
@@ -397,10 +399,13 @@ function DividirModal({ cuenta, item, onCerrar }) {
 }
 
 function Totales({ c }) {
+  const impuestos = impuestosIncluidos(c.items || [], c.descuento);
   return (
     <div className="totales num">
       <div><span>Subtotal</span><span>{pesos(c.subtotal)}</span></div>
       {c.descuento > 0 && <div className="ok-txt"><span>Descuento{c.descuento_motivo ? ` · ${c.descuento_motivo}` : ''}</span><span>−{pesos(c.descuento)}</span></div>}
+      {impuestos.map(g => <div className="peq suave" key={g.impuesto+g.pct}><span>{g.impuesto === 'INC' ? 'Impoconsumo' : g.impuesto} {g.pct}% incluido</span><span>{pesos(g.valor)}</span></div>)}
+      {impuestos.length > 0 && <div className="peq suave"><span>Incluido en el subtotal; no se suma de nuevo.</span></div>}
       {c.propina > 0 && <div><span>Propina</span><span>{pesos(c.propina)}</span></div>}
       <div className="grande"><span>Total</span><span>{pesos(c.total)}</span></div>
       {c.pagado > 0 && <div><span>Pagado</span><span>{pesos(c.pagado)}</span></div>}
@@ -676,12 +681,14 @@ function billetes(m) {
 
 function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const { estado, llamar, ponerCuenta, avisar, imprimir, refrescarCatalogo, ir, config, backend } = usePos();
-  const fe = Boolean(config.facturacion?.activa);
+  const fe = requiereFactura(cuenta.pagos);
+  const proveedorListo = Boolean(config.facturacion?.activa && config.facturacion?.proveedor === 'siigo');
   const [metodo, setMetodo] = useState('efectivo');
   const [monto, setMonto] = useState(cuenta.saldo);
   const [recibido, setRecibido] = useState('');
   const [ref, setRef] = useState('');
   const [partes, setPartes] = useState(1);
+  const [mixto, setMixto] = useState(false);
   // Datos del cliente para la factura; con cédula, teléfono o correo queda en la base de clientes.
   const [cli, setCli] = useState(() => (cuenta.cliente
     ? clienteEditable(cuenta.cliente)
@@ -743,7 +750,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
       });
       ponerCuenta(c);
       refrescarCatalogo().catch(() => {});
-      if (c.fe_estado === 'pendiente') {
+      if (c.fe_estado === 'pendiente' && proveedorListo) {
         // Factura electrónica: se crea en Siigo y se envía a la DIAN antes de imprimir.
         setEnviando(true);
         try {
@@ -755,7 +762,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
           avisar(`Cuenta cerrada, pero la factura electrónica quedó pendiente: ${e.message} Reintenta desde Caja.`, 'error');
         }
       } else {
-        avisar(`Cuenta cerrada · comprobante ${c.numero}`);
+        avisar(c.fe_estado === 'pendiente' ? 'Cuenta cerrada. Factura electrónica pendiente de conectar el proveedor.' : `Cuenta cerrada · comprobante ${c.numero}`);
       }
       if (ticket) imprimir({ tipo: 'comprobante', datos: c });
       onCerrar(); onCerrada();
@@ -768,6 +775,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
       <div className="rejilla2">
         <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
           <Totales c={cuenta} />
+          <p className="peq suave" role="status">{fe ? 'Factura electrónica activada por pago con datáfono.' : 'Factura electrónica apagada. Se activa al registrar un pago con datáfono, también en pagos mixtos.'}</p>
           <div className="campo"><span>Propina voluntaria</span>
             <div className="seg">
               <button type="button" aria-pressed={cuenta.propina === 0} onClick={() => propina(0)}>Sin propina</button>
@@ -786,12 +794,15 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
           )}
         </div>
 
-        {cuenta.saldo > 0 ? (
+        {cuenta.saldo > 0 && mixto ? (
+          <PagoMixto cuenta={cuenta} onCancelar={() => setMixto(false)} onPagado={(c) => { setMonto(c.saldo); setMixto(false); }} />
+        ) : cuenta.saldo > 0 ? (
           <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
             <div className="fila entre"><span className="suave">Saldo</span><span className="monto-grande">{pesos(cuenta.saldo)}</span></div>
             <div className="campo"><span>{partes > 1 ? `Dividir el saldo entre ${partes}` : 'Dividir el saldo entre'}</span>
               <Seg etiqueta="Dividir entre" opciones={[1, 2, 3, 4, 5, 6].map((n) => ({ valor: n, texto: n === 1 ? 'Todo' : String(n) }))} valor={partes} onCambio={dividir} />
             </div>
+            <button className="btn primario" onClick={() => setMixto(true)}>Pago mixto · varios medios</button>
             <div className="metodos" role="group" aria-label="Medio de pago">
               {METODOS.map((m) => <button key={m} type="button" aria-pressed={metodo === m} onClick={() => setMetodo(m)}>{metodoNombre[m]}</button>)}
             </div>
@@ -814,7 +825,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
           <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
             <div className="tarjeta" style={{ background: '#eef6d6', boxShadow: 'none', borderColor: '#d4e59a' }}>
               <b>Cuenta pagada.</b> {fe
-                ? 'Al cerrarla se crea la factura electrónica en Siigo y se envía a la DIAN.'
+                ? (proveedorListo ? 'Pago con datáfono: al cerrar se enviará la factura electrónica.' : 'Pago con datáfono: la factura queda pendiente hasta conectar el proveedor.')
                 : 'Ciérrala para descontar inventario y sacar el comprobante.'}
             </div>
             <h3>Factura a nombre de</h3>
@@ -843,3 +854,4 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
 }
 
 export { Totales };
+

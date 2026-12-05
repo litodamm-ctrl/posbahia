@@ -21,7 +21,7 @@ export default function Ajustes() {
   );
 }
 
-const METODOS_FE = [['efectivo', 'Efectivo'], ['tarjeta', 'Tarjeta'], ['nequi', 'Nequi'], ['transferencia', 'Transferencia'], ['daviplata', 'Daviplata'], ['otro', 'Otro']];
+const METODOS_FE = [['efectivo', 'Efectivo'], ['tarjeta', 'Datáfono'], ['nequi', 'Nequi'], ['transferencia', 'Transferencia'], ['daviplata', 'Daviplata'], ['otro', 'Otro']];
 const AREAS_FE = [['canchas', 'Canchas y clases'], ['bar', 'Bar'], ['cafeteria', 'Cafetería'], ['tienda', 'Pro shop'], ['otros', 'Otros']];
 
 /** Selector de un ID de Siigo: lista si ya se conectó, número si no. */
@@ -42,7 +42,7 @@ function IdSiigo({ etiqueta, valor, opciones, onCambio, texto = (o) => o.nombre 
 }
 
 /** Interruptor y configuración de la factura electrónica con Siigo. */
-function Facturacion() {
+export function Facturacion() {
   const { config, catalogo, backend, avisar, refrescarCatalogo, llamar } = usePos();
   const [f, setF] = useState(() => ({ pagos: {}, impuestos: {}, codigos_area: {}, ...(config.facturacion || {}) }));
   const [cat, setCat] = useState(null);
@@ -52,9 +52,10 @@ function Facturacion() {
   const claves = [...new Set(['IVA 19', 'INC 8', ...catalogo.productos.filter((p) => p.activo && Number(p.impuesto_pct) > 0).map((p) => `${p.impuesto} ${Number(p.impuesto_pct)}`)])];
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const setDe = (grupo, k, v) => setF((x) => ({ ...x, [grupo]: { ...(x[grupo] || {}), [k]: v } }));
-  const listo = Boolean(f.documento_id && f.vendedor_id && f.pagos?.efectivo);
+  const listo = Boolean(f.proveedor === 'siigo' && conexion?.configurado && f.documento_id && f.vendedor_id && f.pagos?.efectivo && f.pagos?.tarjeta);
   const guardar = async (cambios = {}) => {
     const nuevo = { ...f, ...cambios };
+    if (nuevo.activa && !listo) { avisar('Completa la conexión y los medios de pago Efectivo y Datáfono antes de activar.', 'error'); return; }
     await llamar('bpos_guardar_config', { p_clave: 'facturacion', p_valor: nuevo });
     setF(nuevo); await refrescarCatalogo();
     avisar(cambios.activa === true ? 'Facturación electrónica encendida' : cambios.activa === false ? 'Facturación electrónica apagada' : 'Configuración guardada');
@@ -68,8 +69,8 @@ function Facturacion() {
     <section className="tarjeta fe" style={{ display: 'grid', gap: 14 }}>
       <div className="fila entre">
         <div>
-          <h3>Facturación electrónica (Siigo)</h3>
-          <div className="peq suave">Al cerrar cada cuenta se crea la factura en Siigo y se envía a la DIAN. Apágala para trabajar solo con comprobantes internos.</div>
+          <h3>Conexión con el proveedor</h3>
+          <div className="peq suave">Las pre-cuentas no se envían. Al cerrar una cuenta con pago de datáfono, incluso mixto, se prepara la factura electrónica. Sin proveedor conectado queda pendiente.</div>
         </div>
         <button className={`interruptor ${f.activa ? 'on' : ''}`} role="switch" aria-checked={Boolean(f.activa)} disabled={!f.activa && !listo}
           onClick={() => guardar({ activa: !f.activa }).catch(() => {})}>
@@ -77,6 +78,13 @@ function Facturacion() {
         </button>
       </div>
       {!f.activa && !listo && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>Para encenderla: conecta con Siigo, elige tipo de documento, vendedor y medios de pago, y guarda.</div>}
+      <Campo etiqueta="Proveedor de facturación electrónica">
+        <select value={f.proveedor || 'pendiente'} onChange={(e) => setF(x => ({...x, proveedor:e.target.value, activa:false}))}>
+          <option value="pendiente">Por elegir / otro proveedor pendiente de integrar</option>
+          <option value="siigo">Siigo Nube API</option>
+        </select>
+      </Campo>
+      <p className="peq suave">La emisión real requiere elegir el proveedor y configurar sus credenciales. Si eliges otro proveedor se integrará su API.</p>
       <div className="fila entre conexion">
         <span className="peq">
           {conexion == null ? 'Revisando la conexión…'
@@ -85,7 +93,7 @@ function Facturacion() {
                 : conexion.configurado ? <span className="ok-txt">Netlify tiene las credenciales de Siigo.</span>
                   : <span className="alerta-txt">Faltan en Netlify: {[!conexion.credenciales_siigo && 'SIIGO_USERNAME, SIIGO_ACCESS_KEY y SIIGO_PARTNER_ID', !conexion.clave_supabase && 'SUPABASE_SECRET_KEY'].filter(Boolean).join(' y ')}.</span>}
         </span>
-        <button className="btn" disabled={ocupado} onClick={conectar}>{ocupado ? 'Conectando…' : cat ? 'Recargar listas de Siigo' : 'Conectar con Siigo'}</button>
+        <button className="btn" disabled={ocupado || f.proveedor !== 'siigo'} onClick={conectar}>{ocupado ? 'Conectando…' : cat ? 'Recargar listas de Siigo' : 'Conectar con Siigo'}</button>
       </div>
       <div className="rejilla2">
         <IdSiigo etiqueta="Tipo de documento (factura de venta)" valor={f.documento_id} opciones={cat?.documentos} onCambio={(v) => set('documento_id', v)}
@@ -336,3 +344,4 @@ function Categorias() {
     </section>
   );
 }
+

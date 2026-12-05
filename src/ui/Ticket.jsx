@@ -141,7 +141,7 @@ export function TicketCierre({ r, negocio, papel }) {
     <div className={`tk ${papel === '58' ? 'p58' : ''}`}>
       <Cabecera negocio={negocio} />
       <hr />
-      <div className="c t">{r.cerrado_en ? 'CIERRE DE CAJA' : 'CORTE PARCIAL'} N° {r.numero}</div>
+      <div className="c t">{r.cerrado_en ? 'CUADRE Y CIERRE DE CAJA' : 'CUADRE PARCIAL DE CAJA'} N° {r.numero}</div>
       <R a="Abrió" b={`${r.abierto_por} ${fechaLarga(r.abierto_en)}`} />
       {r.cerrado_en && <R a="Cerró" b={`${r.cerrado_por} ${fechaLarga(r.cerrado_en)}`} />}
       <hr />

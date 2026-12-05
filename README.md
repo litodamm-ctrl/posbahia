@@ -90,6 +90,8 @@ El ticket se imprime desde el navegador. En el PC de caja:
    `--kiosk-printing --app=https://TU-SITIO.netlify.app`
 3. En la primera impresión manual: márgenes **Ninguno**, escala **100 %**, sin encabezados ni pies de página.
 
+Tirillas de caja: el **cuadre parcial**, el **cuadre y cierre de caja** y la **entrega de turno** se imprimen solos y además quedan en pantalla con **Imprimir tirilla**. En iPad o iPhone el navegador no deja imprimir sin un toque: ahí se usa ese botón. Las de cajas y turnos anteriores salen con **Tirilla** en el historial.
+
 ## Uso diario
 
 1. **Caja → Abrir caja** con la base.

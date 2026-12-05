@@ -245,6 +245,9 @@ tr.inactivo td { opacity: .5; }
 
 /* ---------- Impresión térmica ---------- */
 #print-root { display: none; }
+/* Tirilla en pantalla (cuadre, cierre, entrega de turno): se ve igual a la impresa. */
+.tirilla-papel { background: #fff; color: #000; margin: 0 auto; width: fit-content; max-width: 100%; max-height: 62vh; overflow: auto;
+  border: 1px solid #d9d4c7; border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, .12); }
 @media print {
   body * { visibility: hidden !important; }
   html, body { background: #fff !important; height: auto; }
@@ -258,6 +261,7 @@ tr.inactivo td { opacity: .5; }
 .tk hr { border: 0; border-top: 1px dashed #000; margin: 4px 0; }
 .tk .r { display: flex; justify-content: space-between; gap: 6px; }
 .tk .r span:last-child { white-space: nowrap; }
+.tk .r span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .tk .g { font-weight: 700; font-size: 1.2em; }
 .tk .it { margin: 2px 0; }
 .tk .sub span:first-child { padding-left: 2ch; }

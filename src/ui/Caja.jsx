@@ -73,7 +73,7 @@ export default function Caja() {
             </div>
             <div className="fila">
               <button className="btn" onClick={() => setModal('mov')}>Entrada / salida</button>
-              <button className="btn" onClick={() => imprimir({ tipo: 'cierre', datos: res })}>Corte parcial</button>
+              <button className="btn" onClick={() => imprimir({ tipo: 'cierre', datos: res }, { ver: true })}>Cuadre parcial</button>
               <button className="btn cobrar" onClick={() => setModal('cerrar')}>Cerrar caja</button>
             </div>
           </div>
@@ -150,7 +150,7 @@ export default function Caja() {
                 <td className="n" data-l="Esperado">{pesos(t.efectivo_esperado)}</td>
                 <td className="n" data-l="Contado">{t.efectivo_contado != null ? pesos(t.efectivo_contado) : '—'}</td>
                 <td className={`n ${t.diferencia < 0 ? 'alerta-txt' : t.diferencia > 0 ? 'ok-txt' : ''}`} data-l="Diferencia">{t.diferencia != null ? pesos(t.diferencia) : '—'}</td>
-                <td data-l=""><button className="btn chico" onClick={() => imprimir({ tipo: 'cierre', datos: t })}>Imprimir</button></td>
+                <td data-l=""><button className="btn chico" onClick={() => imprimir({ tipo: 'cierre', datos: t }, { ver: true })}>Tirilla</button></td>
               </tr>
             ))}</tbody>
           </table></div>
@@ -159,7 +159,7 @@ export default function Caja() {
 
       {modal === 'mov' && <MovimientoModal onCerrar={() => setModal(null)} onListo={(r) => setRes(r)} />}
       {modal === 'cerrar' && res && <Arqueo res={res} abiertas={estado.cuentas.length} onCerrar={() => setModal(null)}
-        onCerrada={async (r) => { imprimir({ tipo: 'cierre', datos: r }); await refrescar(); await cargar(); }} />}
+        onCerrada={async (r) => { imprimir({ tipo: 'cierre', datos: r }, { ver: true }); await refrescar(); await cargar(); }} />}
       {modal?.tipo === 'ref' && (
         <PedirTexto titulo={`Factura Siigo · comprobante ${modal.c.numero}`} etiqueta="N° de factura o POS electrónico" boton="Guardar" obligatorio={false}
           onCerrar={() => setModal(null)}
@@ -411,7 +411,7 @@ function TurnosCaja({ res }) {
   const cargar = useCallback(async () => setLista(await llamar('bpos_turnos_cajero', {}, { silencioso: true })), [llamar]);
   useEffect(() => { cargar().catch(() => {}); }, [cargar, res, mio?.id, estado.turnos_abiertos?.length]);
   const actual = lista.find((t) => t.id === mio?.id);
-  const listo = async (r, msg) => { avisar(msg); if (r) imprimir({ tipo: 'turno', datos: r }); await refrescar(); await cargar(); };
+  const listo = async (r, msg) => { avisar(msg); if (r) imprimir({ tipo: 'turno', datos: r }, { ver: true }); await refrescar(); await cargar(); };
 
   return (
     <div>
@@ -436,7 +436,7 @@ function TurnosCaja({ res }) {
               <td className={`n ${t.diferencia < 0 ? 'alerta-txt' : t.diferencia > 0 ? 'ok-txt' : ''}`} data-l="Diferencia">{t.diferencia != null ? pesos(t.diferencia) : '—'}</td>
               <td data-l="">
                 <div className="fila fin">
-                  <button className="btn chico" onClick={() => imprimir({ tipo: 'turno', datos: t })}>Imprimir</button>
+                  <button className="btn chico" onClick={() => imprimir({ tipo: 'turno', datos: t }, { ver: true })}>Tirilla</button>
                   {esAdmin && !t.cerrado_en && t.id !== mio?.id && <button className="btn chico" onClick={() => setModal({ tipo: 'ajeno', t })}>Cerrar</button>}
                 </div>
               </td>

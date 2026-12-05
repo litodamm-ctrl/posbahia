@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { iniciarBackend } from './api.js';
-import { PosCtx, Cargando, Campo } from './ui/comun.jsx';
+import { PosCtx, Cargando, Campo, Modal } from './ui/comun.jsx';
 import { TicketCuenta, TicketCierre, TicketTurno } from './ui/Ticket.jsx';
 import Venta from './ui/Venta.jsx';
 import Caja from './ui/Caja.jsx';
@@ -67,6 +67,10 @@ function ArteCancha() {
     </svg>
   );
 }
+
+const tituloTirilla = (d) => (d.tipo === 'cierre'
+  ? (d.datos.cerrado_en ? `Cuadre y cierre de caja N° ${d.datos.numero}` : `Cuadre parcial · caja N° ${d.datos.numero}`)
+  : d.datos.cerrado_en ? `Entrega de turno N° ${d.datos.numero} · ${d.datos.cajero}` : `Turno N° ${d.datos.numero} · ${d.datos.cajero}`);
 
 function Ingreso({ backend, onIngreso }) {
   const [usuario, setUsuario] = useState(backend.modo === 'demo' ? 'caja' : '');
@@ -134,6 +138,8 @@ function Pos({ backend, onSalir }) {
   const [vista, setVista] = useState(vistaDelHash);
   const [toast, setToast] = useState(null);
   const [doc, setDoc] = useState(null);
+  // Tirilla de cuadre, cierre o entrega de turno que queda en pantalla con su botón de imprimir.
+  const [tirilla, setTirilla] = useState(null);
   const [errorCarga, setErrorCarga] = useState(null);
   const [cambiandoClave, setCambiandoClave] = useState(false);
   // Pestaña de cliente abierta (se recuerda en este equipo).
@@ -199,12 +205,24 @@ function Pos({ backend, onSalir }) {
   }, []);
   const ir = (v) => { setVista(v); try { history.replaceState(null, '', `#${v}`); } catch { /* vista previa */ } };
 
-  const imprimir = useCallback((d) => {
-    setDoc(d);
-    setTimeout(() => {
-      try { window.print(); } catch { avisar('La impresión no está disponible aquí. Ábrelo desde el POS publicado.', 'error'); }
-    }, 60);
+  const lanzarImpresion = useCallback(() => {
+    try { window.print(); } catch { avisar('La impresión no está disponible aquí. Ábrelo desde el POS publicado.', 'error'); }
   }, [avisar]);
+  /**
+   * Imprime un documento. Con { ver: true } (cuadre, cierre y entrega de turno) además deja la tirilla en
+   * pantalla con «Imprimir tirilla»: si el navegador no deja imprimir solo (iPad, iPhone) o se canceló el
+   * diálogo, se imprime con un toque.
+   */
+  const imprimir = useCallback((d, { ver = false } = {}) => {
+    setDoc(d);
+    if (ver) setTirilla(d);
+    setTimeout(lanzarImpresion, 60);
+  }, [lanzarImpresion]);
+  const imprimirTirilla = useCallback(() => {
+    if (!tirilla) return;
+    flushSync(() => setDoc(tirilla));
+    lanzarImpresion();
+  }, [tirilla, lanzarImpresion]);
 
   const ctx = useMemo(() => ({
     backend, estado, catalogo, refrescar, refrescarCatalogo, llamar, ponerCuenta, avisar, imprimir, ir, cuentaSel, setCuentaSel,
@@ -228,6 +246,11 @@ function Pos({ backend, onSalir }) {
   const visibles = VISTAS.filter((v) => !v.admin || ctx.esAdmin);
   const actual = visibles.some((v) => v.id === vista) ? vista : 'venta';
   const papel = ctx.config.papel || '80';
+  const ticketDe = (d) => (d.tipo === 'cierre'
+    ? <TicketCierre r={d.datos} negocio={ctx.config.negocio} papel={papel} />
+    : d.tipo === 'turno' ? <TicketTurno t={d.datos} negocio={ctx.config.negocio} papel={papel} />
+    : <TicketCuenta cuenta={d.datos} tipo={d.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)}
+        consumidorFinal={ctx.config.facturacion?.consumidor_final || '222222222222'} />);
 
   return (
     <PosCtx.Provider value={ctx}>
@@ -270,15 +293,16 @@ function Pos({ backend, onSalir }) {
         </main>
       </div>
       {toast && <div className={`toast ${toast.tipo === 'error' ? 'error' : ''}`} role="status">{toast.texto}</div>}
-      {createPortal(
-        doc ? (doc.tipo === 'cierre'
-          ? <TicketCierre r={doc.datos} negocio={ctx.config.negocio} papel={papel} />
-          : doc.tipo === 'turno' ? <TicketTurno t={doc.datos} negocio={ctx.config.negocio} papel={papel} />
-          : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)}
-              consumidorFinal={ctx.config.facturacion?.consumidor_final || '222222222222'} />)
-          : null,
-        document.getElementById('print-root'),
+      {tirilla && (
+        <Modal titulo={tituloTirilla(tirilla)} onCerrar={() => setTirilla(null)} pie={<>
+          <span className="suave peq" style={{ marginRight: 'auto' }}>¿No salió? Toca «Imprimir tirilla».</span>
+          <button className="btn" onClick={() => setTirilla(null)}>Listo</button>
+          <button className="btn primario foco" onClick={imprimirTirilla}>Imprimir tirilla</button>
+        </>}>
+          <div className="tirilla-papel">{ticketDe(tirilla)}</div>
+        </Modal>
       )}
+      {createPortal(doc ? ticketDe(doc) : null, document.getElementById('print-root'))}
       <style>{`@page { size: ${papel === '58' ? '58mm' : '80mm'} auto; margin: 0; }`}</style>
     </PosCtx.Provider>
   );

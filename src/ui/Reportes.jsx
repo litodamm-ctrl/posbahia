@@ -29,7 +29,7 @@ function Barras({ filas, etiqueta, valor = 'total', extra }) {
   );
 }
 
-export default function Reportes() {
+export default function Reportes({ incrustado = false }) {
   const { llamar, avisar, config } = usePos();
   const corte = config.jornada_corte || '06:00';
   const [preset, setPreset] = useState('hoy');
@@ -82,9 +82,9 @@ export default function Reportes() {
   const horas = r ? Array.from({ length: 24 }, (_, h) => Number(r.por_hora.find((x) => x.hora === h)?.total || 0)) : [];
 
   return (
-    <div className="pagina">
+    <div className={incrustado ? 'incrustado' : 'pagina'}>
       <div className="fila entre">
-        <h2>Reportes de ventas</h2>
+        {incrustado ? <h3>Ventas del periodo</h3> : <h2>Reportes de ventas</h2>}
         <button className="btn" onClick={() => exportar().catch(() => {})}>Exportar detalle CSV</button>
       </div>
       <div className="fila">

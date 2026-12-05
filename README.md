@@ -14,11 +14,21 @@ Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería,
 - **Más vendidos**: el catálogo de la venta arranca en «★ Más vendidos», los productos que aparecen en más cuentas cobradas de los últimos 30 días (con poco historial, desde el comienzo). La búsqueda siempre busca en todo el catálogo.
 - **Canchas por franja**: eliges cancha, hora y duración (1 h, 1 h 30 por defecto, 2 h) y el precio sale de las franjas: $100.000 (06:00–11:00 y 15:00–17:00), $80.000 (11:00–15:00), $140.000 (17:00 en adelante), por bloques de 30 min. Se puede ajustar el precio.
 - **Dividir**: pasar productos (o parte de una línea) a otra cuenta, o dividir el saldo en partes iguales con pagos mixtos (Nequi, tarjeta, efectivo…).
-- **Cobro**: efectivo con cambio, tarjeta, Nequi, Daviplata, transferencia; abonos parciales; propina voluntaria (10 % sugerido); descuentos con motivo (el cajero tiene tope de 10 %, “Miembro Elite 10 %” a un toque).
+- **Cobro**: efectivo con cambio, datáfono (tarjeta), Nequi, Daviplata, transferencia; abonos parciales; propina voluntaria (10 % sugerido); descuentos con motivo (el cajero tiene tope de 10 %, “Miembro Elite 10 %” a un toque).
+- **Pago mixto**: en «Facturar y cobrar» → **Pago mixto (varios medios)**, se reparte el saldo entre varios medios en un solo paso (por ejemplo $30.000 en efectivo + el resto con datáfono). La última línea se llena sola con lo que falta; el efectivo lleva lo recibido y el cambio. Se guardan todos o ninguno.
+- **Impoconsumo**: el negocio solo cobra INC 8 %, incluido en los precios (Ajustes → Impuestos). El comprobante, los reportes y la factura electrónica lo desglosan; no se crean productos con IVA.
+- **Factura electrónica por cuenta**: con el módulo encendido, cada cuenta va **sin** factura electrónica por defecto. Se emite si el cliente la pide (interruptor en la pre-cuenta o al cobrar) y **siempre** que se pague con datáfono.
+- **Turnos de cajeros**: la caja queda abierta todo el día y cada cajero **abre su turno** al llegar (puede contar el efectivo que recibe) y lo **cierra al irse** contando el efectivo que entrega. Su entrega imprime lo que cobró por medio de pago, lo que debe haber y la diferencia. Cobrar abre el turno si el cajero no lo había abierto; al cerrar la caja se cierran todos los turnos y salen en el cierre.
 - **Caja que no se cierra sola**: puede pasar de la medianoche y sigue abierta hasta que la cierres. Para los reportes, el día cambia a las 06:00 (configurable): lo vendido de madrugada cuenta para la noche anterior. También hay reportes **por caja**.
 - **Cierre en una pantalla**: lo que debe haber por medio de pago, conteo del efectivo por billetes y monedas (o el total), diferencia al instante, y opción de dejar la base y abrir la siguiente caja en el mismo paso. Imprime el cierre con el conteo y el efectivo a retirar.
 - **Inventario**: stock que baja al cerrar cada cuenta, entradas de compra con costo, conteos físicos, kardex por producto, alertas de stock bajo, importación desde Siigo/CSV y exportación.
-- **Reportes** (administrador): ventas por área (bar, cafetería, canchas, pro shop), por medio de pago, por categoría, por hora, top de productos, impuestos incluidos, control (pre-cuentas canceladas, valores bajados, comprobantes anulados), historial de cancelaciones y detalle CSV.
+- **Administración** (administrador):
+  - **Resumen** del periodo: ventas, impoconsumo por declarar, ventas sin impuestos, compras, gastos y resultado; mes a mes en rangos largos.
+  - **Ventas**: por área (bar, cafetería, canchas, pro shop), medio de pago, categoría, hora, top de productos, impuestos, control (pre-cuentas canceladas, valores bajados, comprobantes anulados) e historial de cancelaciones.
+  - **Compras**: facturas de proveedores con sus renglones. Los productos del inventario suben de existencias (por unidad o por empaque, p. ej. canasta × 30) y quedan con el costo real (IVA y descuento repartidos). Se pagan de contado, con el efectivo de la caja o a crédito (cuentas por pagar con vencimiento). Anular devuelve las existencias.
+  - **Gastos**: arriendo, servicios, mantenimiento, publicidad, impuestos y demás; si se pagan con el efectivo de la caja salen como salida de caja.
+  - **Nómina**: pagos por empleado con periodo, devengado, deducciones y neto; seguridad social (PILA), prestaciones y liquidaciones.
+  - **Informes** para descargar (CSV que abre en Excel): resumen, ventas por comprobante, ventas detalladas, por producto, por día, impoconsumo, compras, cuentas por pagar, gastos, nómina, cierres de caja, turnos de cajeros, cancelaciones, inventario valorizado y clientes.
 - **Ticket térmico** de 80 o 58 mm: pre-cuenta, estado de cuenta (con propina sugerida), comprobante y cierre de caja.
 - **Roles**: cajero y administrador. Varias pantallas a la vez (tablet en la barra, PC en caja): se sincronizan cada 5 segundos.
 - **Usuarios desde la app**: el administrador crea usuarios y restablece claves en Ajustes; cada quien cambia su clave tocando su nombre arriba.
@@ -84,8 +94,9 @@ El ticket se imprime desde el navegador. En el PC de caja:
 1. **Caja → Abrir caja** con la base.
 2. **Venta → + Cliente**: busca al cliente (nombre, teléfono o cédula) o escribe su nombre, y se abre su pestaña con su pre-cuenta. Agrega productos o **Cancha**.
 3. Si un valor se comparte (la cancha, una botella), usa **Dividir** en esa línea y elige los clientes. **Imprimir pre-cuenta** cuando el cliente la pida. Se pueden hacer abonos en cualquier momento.
-4. **Facturar y cobrar**: registra uno o varios pagos; con saldo en cero, completa los datos del cliente (quedan en la base) y **Facturar y cerrar cuenta** (descuenta inventario, asigna número e imprime a nombre del cliente). Anota el número de la factura de Siigo si ya la sacaste.
-5. Al final del turno, a la hora que sea: **Caja → Cerrar caja**, cuenta los billetes y cierra. Las cuentas abiertas pasan a la siguiente caja.
+0. Cada cajero al llegar: **Caja → Abrir mi turno**; al irse: **Cerrar mi turno y entregar** (cuenta el efectivo e imprime la entrega).
+4. **Facturar y cobrar**: registra uno o varios pagos (o **Pago mixto**); con saldo en cero, completa los datos del cliente (quedan en la base) y cierra (descuenta inventario, asigna número e imprime a nombre del cliente). Si el cliente pide factura electrónica, prende el interruptor; con datáfono va sola.
+5. Al final del día, a la hora que sea: **Caja → Cerrar caja**, cuenta los billetes y cierra. Las cuentas abiertas pasan a la siguiente caja y los turnos abiertos se cierran con ella.
 
 Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe por qué. Queda en el historial y en el cierre. Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
 
@@ -95,10 +106,11 @@ Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe
 
 1. En Siigo Nube → **Alianzas → Mi credencial API**: crea la aplicación (tipo desarrollo propio) y copia el **usuario API**, la **access key** y el **Partner-Id**.
 2. En Netlify (variables secretas): `SIIGO_USERNAME`, `SIIGO_ACCESS_KEY`, `SIIGO_PARTNER_ID` y `SUPABASE_SECRET_KEY`. Vuelve a publicar.
-3. En el POS → **Ajustes → Facturación electrónica**: **Conectar con Siigo**, elige tipo de documento (factura de venta electrónica), vendedor, el impuesto de Siigo para cada tarifa (IVA 19 %, INC 8 %…) y el medio de pago de Siigo para cada uno del POS. Pon los códigos de producto de Siigo (por producto en Inventario, por área o uno genérico). **Guardar**.
+3. En el POS → **Ajustes → Facturación electrónica**: **Conectar con Siigo**, elige tipo de documento (factura de venta electrónica), vendedor, el impuesto de Siigo para el INC 8 % y el medio de pago de Siigo para cada uno del POS. Pon los códigos de producto de Siigo (por producto en Inventario, por área o uno genérico). **Guardar**.
 4. Prende el interruptor. Recomendado: primero desmarca «Enviar a la DIAN al crearla», cierra una cuenta de prueba, revísala en Siigo y luego vuelve a marcarlo.
 
 **Cómo funciona:**
+- Cada cuenta va sin factura electrónica por defecto. Se factura electrónicamente cuando el cliente la pide (interruptor en la pre-cuenta o al cobrar) y siempre que haya un pago con datáfono.
 - Al **Facturar electrónicamente y cerrar**, el POS crea la factura en Siigo (con una clave de idempotencia, así un reintento nunca la duplica) y la envía a la DIAN; el comprobante impreso lleva el número y el CUFE.
 - Sin cédula/NIT va a consumidor final (`222222222222`). Con documento, si el cliente no existe en Siigo se crea; con correo, Siigo le envía la factura.
 - La propina no se factura (no es ingreso del negocio); los descuentos se reparten en las líneas.

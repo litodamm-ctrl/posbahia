@@ -2,25 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { iniciarBackend } from './api.js';
 import { PosCtx, Cargando, Campo } from './ui/comun.jsx';
-import { TicketCuenta, TicketCierre } from './ui/Ticket.jsx';
+import { TicketCuenta, TicketCierre, TicketTurno } from './ui/Ticket.jsx';
 import Venta from './ui/Venta.jsx';
 import Caja from './ui/Caja.jsx';
 import Inventario from './ui/Inventario.jsx';
-import Reportes from './ui/Reportes.jsx';
 import Clientes from './ui/Clientes.jsx';
 import Ajustes from './ui/Ajustes.jsx';
+import Administracion from './ui/Admin.jsx';
 
 const VISTAS = [
   { id: 'venta', texto: 'Venta' },
   { id: 'caja', texto: 'Caja' },
   { id: 'clientes', texto: 'Clientes' },
   { id: 'inventario', texto: 'Inventario' },
-  { id: 'reportes', texto: 'Reportes', admin: true },
+  { id: 'admin', texto: 'Administración', admin: true },
   { id: 'ajustes', texto: 'Ajustes', admin: true },
 ];
 
 function vistaDelHash() {
   const h = (typeof location !== 'undefined' ? location.hash : '').replace('#', '');
+  if (h === 'reportes') return 'admin';
   return VISTAS.some((v) => v.id === h) ? h : 'venta';
 }
 
@@ -243,6 +244,11 @@ function Pos({ backend, onSalir }) {
             <button className={`estado-caja ${estado.turno ? '' : 'cerrada'}`} onClick={() => ir('caja')}>
               <i />{estado.turno ? `Caja ${estado.turno.numero} abierta` : 'Caja cerrada'}
             </button>
+            {estado.turno && (
+              <button className={`turno-pill ${estado.mi_turno ? '' : 'sin'}`} onClick={() => ir('caja')} title={estado.mi_turno ? 'Tu turno está abierto' : 'No has abierto tu turno'}>
+                {estado.mi_turno ? `Mi turno ${estado.mi_turno.numero}` : 'Sin turno'}
+              </button>
+            )}
             <div className="usuario">
               <button className="btn chico" title="Cambiar mi clave" disabled={backend.modo === 'demo'} onClick={() => setCambiandoClave(true)}>{estado.yo.nombre}{ctx.esAdmin ? ' · admin' : ''}</button>
               <button className="btn chico" onClick={onSalir}>Salir</button>
@@ -259,7 +265,7 @@ function Pos({ backend, onSalir }) {
           {actual === 'caja' && <Caja />}
           {actual === 'clientes' && <Clientes />}
           {actual === 'inventario' && <Inventario />}
-          {actual === 'reportes' && <Reportes />}
+          {actual === 'admin' && <Administracion />}
           {actual === 'ajustes' && <Ajustes />}
         </main>
       </div>
@@ -267,6 +273,7 @@ function Pos({ backend, onSalir }) {
       {createPortal(
         doc ? (doc.tipo === 'cierre'
           ? <TicketCierre r={doc.datos} negocio={ctx.config.negocio} papel={papel} />
+          : doc.tipo === 'turno' ? <TicketTurno t={doc.datos} negocio={ctx.config.negocio} papel={papel} />
           : <TicketCuenta cuenta={doc.datos} tipo={doc.tipo} negocio={ctx.config.negocio} papel={papel} propinaPct={Number(ctx.config.propina_pct ?? 10)}
               consumidorFinal={ctx.config.facturacion?.consumidor_final || '222222222222'} />)
           : null,

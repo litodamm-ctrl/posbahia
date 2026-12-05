@@ -354,3 +354,38 @@ tr.inactivo td { opacity: .5; }
 .tk .valor { font-weight: 800; font-size: 1.9em; margin: 2px 0 6px; }
 .tk .impuestos { font-size: .9em; margin-top: 4px; }
 .tk .pie { margin-top: 8px; font-size: .9em; }
+
+/* v7: pago mixto, factura electrónica por cuenta, turnos, administración */
+.mixto { display: grid; gap: 8px; }
+.mixto-fila { display: grid; grid-template-columns: minmax(132px, 1.2fr) minmax(110px, 1fr) minmax(0, 1.1fr) auto; gap: 6px; align-items: center; }
+.mixto-fila .campo { gap: 0; }
+.mixto-fila select, .mixto-fila input { min-height: 44px; }
+@media (max-width: 560px) { .mixto-fila { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; } .mixto-fila > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; } }
+.fe-switch { padding: 8px 10px; border: 1px dashed var(--linea-2); border-radius: 10px; background: var(--papel); }
+.fe-switch.on { border-style: solid; border-color: #d4e59a; background: #f4f9e4; }
+.fe-switch input:disabled { opacity: 1; }
+.turno-pill { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 999px; font-weight: 700; font-size: 13px; background: rgba(255, 255, 255, .1); color: #fff; border: 1px solid rgba(255, 255, 255, .25); cursor: pointer; min-height: 36px; }
+.turno-pill.sin { border-style: dashed; color: #f6d3ae; }
+.compra-items { display: grid; gap: 6px; }
+.compra-items .ci { display: grid; grid-template-columns: minmax(0, 2.4fr) 70px 84px minmax(110px, 1fr) 100px auto; gap: 6px; align-items: start; }
+.compra-items .ci.enc { font-size: 12px; font-weight: 700; color: var(--suave); }
+.compra-items .ci .campo { gap: 0; }
+.compra-items .ci > .n { align-self: center; text-align: right; }
+@media (max-width: 760px) {
+  .compra-items .ci { grid-template-columns: minmax(0, .8fr) minmax(0, .8fr) minmax(0, 1.4fr); padding-bottom: 8px; border-bottom: 1px solid var(--linea); }
+  .compra-items .ci > :first-child { grid-column: 1 / -1; }
+  .compra-items .ci > .n { grid-column: 1 / 3; text-align: left; }
+  .compra-items .ci > button { justify-self: end; }
+  .compra-items .ci.enc { display: none; }
+}
+.totales-compra { align-self: end; }
+.totales-compra td { padding: 4px 6px; }
+.informes { display: grid; gap: 0; }
+.informe { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--linea); }
+.informe:first-child { border-top: 0; }
+
+.kpis.seis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 760px) { .kpis.seis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 420px) { .kpis.seis { grid-template-columns: minmax(0, 1fr); } }
+.kpis .tarjeta b { white-space: nowrap; }
+.incrustado { display: grid; gap: 16px; }

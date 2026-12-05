@@ -148,6 +148,8 @@ create table if not exists public.bpos_pagos (
   anulado_por uuid references public.bpos_usuarios(user_id),
   anulado_en timestamptz
 );
+-- Orden de registro: varios pagos de un pago mixto comparten la misma hora
+alter table public.bpos_pagos add column if not exists orden bigserial;
 create index if not exists bpos_pagos_cuenta on public.bpos_pagos (cuenta_id);
 create index if not exists bpos_pagos_turno on public.bpos_pagos (turno_id);
 
@@ -214,6 +216,9 @@ begin
   end if;
 end $$;
 create index if not exists bpos_cuentas_fe_pendientes on public.bpos_cuentas (cerrada_en) where fe_estado in ('pendiente', 'enviando', 'error', 'rechazada');
+-- La factura electrónica va apagada en cada cuenta: se prende si el cliente la pide,
+-- y siempre que la cuenta se pague con datáfono (tarjeta).
+alter table public.bpos_cuentas add column if not exists fe_solicitada boolean not null default false;
 alter table public.bpos_productos add column if not exists codigo_siigo text;
 
 -- v5: historial de cancelaciones. Cada pre-cuenta cancelada sin pagar y cada comprobante anulado queda
@@ -269,6 +274,97 @@ alter table public.bpos_items
   drop column if exists tocado_por,
   drop column if exists tocado_cant;
 
+-- v6: turnos de cajero. Hay una sola caja abierta (bpos_turnos); dentro de ella cada cajero abre su turno
+-- al llegar y lo cierra al irse, con lo que cobró y el conteo del efectivo que entrega.
+create sequence if not exists public.bpos_turno_cajero_seq;
+create table if not exists public.bpos_turnos_cajero (
+  id uuid primary key default gen_random_uuid(),
+  numero bigint not null unique default nextval('public.bpos_turno_cajero_seq'),
+  caja_id uuid not null references public.bpos_turnos(id),
+  usuario_id uuid not null references public.bpos_usuarios(user_id),
+  abierto_en timestamptz not null default now(),
+  efectivo_inicial bigint,
+  contado_inicial bigint,
+  cerrado_en timestamptz,
+  cerrado_por uuid references public.bpos_usuarios(user_id),
+  efectivo_esperado bigint,
+  efectivo_contado bigint,
+  diferencia bigint,
+  conteo jsonb,
+  notas text,
+  resumen jsonb
+);
+-- Un turno abierto por cajero.
+create unique index if not exists bpos_un_turno_cajero_abierto on public.bpos_turnos_cajero (usuario_id) where cerrado_en is null;
+create index if not exists bpos_turnos_cajero_caja on public.bpos_turnos_cajero (caja_id, abierto_en);
+
+-- v6: gastos del negocio (nómina, arriendo, servicios…). Si se pagan con el efectivo de la caja,
+-- salen como salida de caja y cuadran en el arqueo.
+create table if not exists public.bpos_gastos (
+  id uuid primary key default gen_random_uuid(),
+  fecha date not null,
+  categoria text not null check (categoria in ('nomina', 'arriendo', 'servicios', 'proveedores', 'mantenimiento',
+                                               'impuestos', 'publicidad', 'otros')),
+  descripcion text not null,
+  beneficiario text,
+  valor bigint not null check (valor > 0),
+  medio text not null check (medio in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'otro')),
+  referencia text,
+  mov_caja_id uuid references public.bpos_mov_caja(id),
+  creado_por uuid references public.bpos_usuarios(user_id),
+  creado_en timestamptz not null default now(),
+  anulado boolean not null default false,
+  anulado_por uuid references public.bpos_usuarios(user_id),
+  anulado_en timestamptz,
+  anulado_motivo text
+);
+create index if not exists bpos_gastos_fecha on public.bpos_gastos (fecha desc);
+-- Nómina: empleado, periodo, devengado y deducciones (el valor del gasto es lo que se pagó)
+alter table public.bpos_gastos add column if not exists detalle jsonb;
+
+-- Facturas de compra a proveedores. Los productos del inventario suben de existencias y de costo.
+create sequence if not exists public.bpos_compra_seq;
+create table if not exists public.bpos_compras (
+  id uuid primary key default gen_random_uuid(),
+  numero bigint not null unique default nextval('public.bpos_compra_seq'),
+  fecha date not null,
+  proveedor text not null,
+  proveedor_nit text,
+  factura text,
+  subtotal bigint not null default 0 check (subtotal >= 0),
+  descuento bigint not null default 0 check (descuento >= 0),
+  impuestos bigint not null default 0 check (impuestos >= 0),
+  total bigint not null check (total > 0),
+  medio text not null check (medio in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'credito', 'otro')),
+  pagada boolean not null default true,
+  vence date,
+  pagada_en date,
+  pago_medio text check (pago_medio in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'otro')),
+  referencia text,
+  notas text,
+  mov_caja_id uuid references public.bpos_mov_caja(id),
+  creado_por uuid references public.bpos_usuarios(user_id),
+  creado_en timestamptz not null default now(),
+  anulado boolean not null default false,
+  anulado_por uuid references public.bpos_usuarios(user_id),
+  anulado_en timestamptz,
+  anulado_motivo text
+);
+create index if not exists bpos_compras_fecha on public.bpos_compras (fecha desc);
+create table if not exists public.bpos_compras_items (
+  id uuid primary key default gen_random_uuid(),
+  compra_id uuid not null references public.bpos_compras(id) on delete cascade,
+  producto_id uuid references public.bpos_productos(id),
+  descripcion text not null,
+  cantidad numeric(14,4) not null check (cantidad > 0),
+  empaque numeric(14,4) not null default 1 check (empaque > 0),
+  costo_unit bigint not null check (costo_unit >= 0),
+  total bigint not null check (total >= 0),
+  orden int not null default 0
+);
+create index if not exists bpos_compras_items_compra on public.bpos_compras_items (compra_id);
+alter table public.bpos_mov_stock add column if not exists compra_id uuid references public.bpos_compras(id);
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -278,11 +374,12 @@ declare t text;
 begin
   foreach t in array array['bpos_usuarios','bpos_config','bpos_categorias','bpos_productos','bpos_mesas',
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
-                           'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes'] loop
+                           'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
+                           'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
-  revoke all on sequence public.bpos_turno_seq, public.bpos_comprobante_seq from anon, authenticated;
+  revoke all on sequence public.bpos_turno_seq, public.bpos_comprobante_seq, public.bpos_compra_seq from anon, authenticated;
 end $$;
 
 -- ---------------------------------------------------------------------
@@ -334,6 +431,18 @@ language sql stable security definer set search_path = public, pg_temp as $$
     cross join lateral (select coalesce(sum(x.monto), 0)::bigint as pagado
                           from public.bpos_pagos x where x.cuenta_id = c.id and not x.anulado) p
    where c.id = p_cuenta
+$$;
+
+-- Pesos con punto de miles para los mensajes: $80.000
+create or replace function public.bpos__pesos(p bigint)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select '$' || replace(to_char(coalesce(p, 0), 'FM999,999,999,990'), ',', '.')
+$$;
+
+-- El negocio solo cobra impoconsumo (INC), no IVA (Ajustes → Impuestos). Viene encendido.
+create or replace function public.bpos__solo_inc()
+returns boolean language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce((select (valor->>'solo_inc')::boolean from public.bpos_config where clave = 'impuestos'), true)
 $$;
 
 -- Teléfono solo con dígitos; un celular colombiano de 10 dígitos queda con el 57 adelante.
@@ -406,6 +515,8 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'cliente_id', c.cliente_id, 'cliente', case when c.cliente_id is not null then public.bpos__cliente_json(c.cliente_id) end,
     'cliente_nombre', c.cliente_nombre, 'cliente_doc', c.cliente_doc, 'cliente_email', c.cliente_email, 'ref_factura', c.ref_factura,
     'fe_estado', c.fe_estado, 'fe_numero', c.fe_numero, 'fe_cufe', c.fe_cufe, 'fe_error', c.fe_error, 'fe_id', c.fe_id,
+    'fe_solicitada', c.fe_solicitada,
+    'fe_datafono', exists (select 1 from public.bpos_pagos x where x.cuenta_id = c.id and not x.anulado and x.metodo = 'tarjeta'),
     'descuento', t.descuento, 'descuento_motivo', c.descuento_motivo, 'propina', t.propina,
     'abierta_en', c.abierta_en, 'abierta_por', ua.nombre,
     'cerrada_en', c.cerrada_en, 'cerrada_por', uc.nombre,
@@ -420,7 +531,7 @@ returns jsonb language sql stable security definer set search_path = public, pg_
     'pagos', coalesce((select jsonb_agg(jsonb_build_object(
                 'id', x.id, 'metodo', x.metodo, 'monto', x.monto, 'recibido', x.recibido, 'cambio', x.cambio,
                 'referencia', x.referencia, 'creado_en', x.creado_en, 'turno_id', x.turno_id)
-                order by x.creado_en, x.id)
+                order by x.creado_en, x.orden)
               from public.bpos_pagos x where x.cuenta_id = c.id and not x.anulado), '[]'::jsonb),
     'subtotal', t.subtotal, 'total', t.total, 'pagado', t.pagado, 'saldo', t.saldo)
   from public.bpos_cuentas c
@@ -459,6 +570,98 @@ returns date language sql stable security definer set search_path = public, pg_t
   select ((p_ts at time zone 'America/Bogota')
           - coalesce((select (valor #>> '{}')::interval from public.bpos_config where clave = 'jornada_corte'), interval '6 hours'))::date
 $$;
+
+-- Efectivo que debería haber en la caja ahora: base + ventas en efectivo + entradas - salidas.
+create or replace function public.bpos__efectivo_caja(p_caja uuid)
+returns bigint language sql stable security definer set search_path = public, pg_temp as $$
+  select t.base
+       + coalesce((select sum(monto) from public.bpos_pagos where turno_id = p_caja and not anulado and metodo = 'efectivo'), 0)
+       + coalesce((select sum(monto) from public.bpos_mov_caja where turno_id = p_caja and tipo = 'entrada'), 0)
+       - coalesce((select sum(monto) from public.bpos_mov_caja where turno_id = p_caja and tipo = 'salida'), 0)
+    from public.bpos_turnos t where t.id = p_caja
+$$;
+
+-- Resumen del turno de un cajero: lo que cobró él, las cuentas que cerró, sus movimientos y cancelaciones,
+-- y el efectivo de la caja al recibir y al entregar.
+create or replace function public.bpos__turno_cajero_resumen(p_id uuid)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  with w as (select tc.*, coalesce(tc.cerrado_en, now()) as hasta from public.bpos_turnos_cajero tc where tc.id = p_id),
+  pg as (select p.metodo, sum(p.monto)::bigint as monto, count(*) as n
+           from public.bpos_pagos p, w
+          where p.turno_id = w.caja_id and p.creado_por = w.usuario_id and not p.anulado
+            and p.creado_en >= w.abierto_en and p.creado_en <= w.hasta
+          group by p.metodo),
+  cc as (select count(*) as n, coalesce(sum(c.propina), 0)::bigint as propinas
+           from public.bpos_cuentas c, w
+          where c.estado = 'pagada' and c.turno_id = w.caja_id and c.cerrada_por = w.usuario_id
+            and c.cerrada_en >= w.abierto_en and c.cerrada_en <= w.hasta),
+  mc as (select m.tipo, sum(m.monto)::bigint as monto
+           from public.bpos_mov_caja m, w
+          where m.turno_id = w.caja_id and m.creado_por = w.usuario_id and m.creado_en >= w.abierto_en and m.creado_en <= w.hasta
+          group by m.tipo),
+  cx as (select count(*) as n, coalesce(sum(x.valor), 0)::bigint as valor
+           from public.bpos_cancelaciones x, w
+          where x.usuario_id = w.usuario_id and x.tipo = 'precuenta' and x.creado_en >= w.abierto_en and x.creado_en <= w.hasta)
+  select jsonb_build_object(
+    'id', w.id, 'numero', w.numero, 'caja_id', w.caja_id, 'caja', (select numero from public.bpos_turnos where id = w.caja_id),
+    'usuario_id', w.usuario_id, 'cajero', (select nombre from public.bpos_usuarios where user_id = w.usuario_id),
+    'abierto_en', w.abierto_en, 'cerrado_en', w.cerrado_en,
+    'cerrado_por', (select nombre from public.bpos_usuarios where user_id = w.cerrado_por),
+    'pagos', coalesce((select jsonb_object_agg(metodo, monto) from pg), '{}'::jsonb),
+    'pagos_n', coalesce((select jsonb_object_agg(metodo, n) from pg), '{}'::jsonb),
+    'total_cobrado', coalesce((select sum(monto) from pg), 0),
+    'efectivo_cobrado', coalesce((select monto from pg where metodo = 'efectivo'), 0),
+    'cuentas_cerradas', cc.n, 'propinas', cc.propinas,
+    'entradas', coalesce((select monto from mc where tipo = 'entrada'), 0),
+    'salidas', coalesce((select monto from mc where tipo = 'salida'), 0),
+    'precuentas_canceladas', cx.n, 'cancelado', cx.valor,
+    'efectivo_inicial', w.efectivo_inicial, 'contado_inicial', w.contado_inicial,
+    'efectivo_esperado', coalesce(w.efectivo_esperado, public.bpos__efectivo_caja(w.caja_id)),
+    'efectivo_contado', w.efectivo_contado, 'diferencia', w.diferencia, 'conteo', w.conteo, 'notas', w.notas)
+  from w, cc, cx
+$$;
+
+-- Abre el turno del cajero en la caja abierta (si ya lo tiene abierto en esa caja, lo devuelve).
+create or replace function public.bpos__abrir_turno_cajero(p_uid uuid, p_caja uuid, p_contado bigint default null)
+returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_id uuid; v_caja uuid;
+begin
+  select id, caja_id into v_id, v_caja from public.bpos_turnos_cajero where usuario_id = p_uid and cerrado_en is null;
+  if v_id is not null and v_caja = p_caja then return v_id; end if;
+  if v_id is not null then
+    -- Quedó abierto de una caja anterior: se cierra sin conteo.
+    update public.bpos_turnos_cajero set cerrado_en = now(), cerrado_por = p_uid, notas = 'Cerrado al empezar otro turno'
+     where id = v_id;
+    update public.bpos_turnos_cajero set resumen = public.bpos__turno_cajero_resumen(v_id) where id = v_id;
+  end if;
+  insert into public.bpos_turnos_cajero (caja_id, usuario_id, efectivo_inicial, contado_inicial)
+  values (p_caja, p_uid, public.bpos__efectivo_caja(p_caja), p_contado)
+  returning id into v_id;
+  perform public.bpos__aud(p_uid, 'abrir_turno_cajero', null, jsonb_build_object('turno', v_id, 'contado', p_contado));
+  return v_id;
+end $$;
+
+create or replace function public.bpos__cerrar_turno_cajero(p_id uuid, p_por uuid, p_contado bigint, p_conteo jsonb, p_notas text)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  tc public.bpos_turnos_cajero;
+  v_esp bigint;
+  v_res jsonb;
+begin
+  select * into tc from public.bpos_turnos_cajero where id = p_id for update;
+  if not found or tc.cerrado_en is not null then raise exception 'Ese turno ya está cerrado.'; end if;
+  v_esp := public.bpos__efectivo_caja(tc.caja_id);
+  update public.bpos_turnos_cajero
+     set cerrado_en = now(), cerrado_por = p_por, efectivo_esperado = v_esp, efectivo_contado = p_contado,
+         diferencia = case when p_contado is not null then p_contado - v_esp end,
+         conteo = p_conteo, notas = nullif(btrim(coalesce(p_notas, '')), '')
+   where id = p_id;
+  v_res := public.bpos__turno_cajero_resumen(p_id);
+  update public.bpos_turnos_cajero set resumen = v_res where id = p_id;
+  perform public.bpos__aud(p_por, 'cerrar_turno_cajero', null,
+    jsonb_build_object('turno', p_id, 'esperado', v_esp, 'contado', p_contado));
+  return v_res;
+end $$;
 
 create or replace function public.bpos__turno_resumen(p_turno uuid)
 returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
@@ -500,6 +703,9 @@ returns jsonb language sql stable security definer set search_path = public, pg_
                                  'comprobante', jsonb_build_object('n', count(*) filter (where tipo = 'comprobante'),
                                                                    'valor', coalesce(sum(valor) filter (where tipo = 'comprobante'), 0)))
                                 from public.bpos_cancelaciones where turno_id = p_turno),
+    -- Turnos de los cajeros en esta caja.
+    'turnos', coalesce((select jsonb_agg(coalesce(tc.resumen, public.bpos__turno_cajero_resumen(tc.id)) order by tc.abierto_en)
+                          from public.bpos_turnos_cajero tc where tc.caja_id = p_turno), '[]'::jsonb),
     'movimientos', coalesce((select jsonb_agg(jsonb_build_object('tipo', m.tipo, 'monto', m.monto, 'motivo', m.motivo,
                                    'creado_en', m.creado_en, 'por', u.nombre) order by m.creado_en)
                                from public.bpos_mov_caja m left join public.bpos_usuarios u on u.user_id = m.creado_por
@@ -523,6 +729,12 @@ begin
                                         'base', t.base, 'abierto_por', u.nombre)
                 from public.bpos_turnos t join public.bpos_usuarios u on u.user_id = t.abierto_por
                where t.cerrado_en is null),
+    'mi_turno', (select jsonb_build_object('id', tc.id, 'numero', tc.numero, 'abierto_en', tc.abierto_en)
+                   from public.bpos_turnos_cajero tc where tc.usuario_id = v_uid and tc.cerrado_en is null),
+    'turnos_abiertos', coalesce((select jsonb_agg(jsonb_build_object('id', tc.id, 'numero', tc.numero, 'usuario_id', tc.usuario_id,
+                                                                     'cajero', u.nombre, 'abierto_en', tc.abierto_en) order by tc.abierto_en)
+                                   from public.bpos_turnos_cajero tc join public.bpos_usuarios u on u.user_id = tc.usuario_id
+                                  where tc.cerrado_en is null), '[]'::jsonb),
     'cuentas', coalesce((select jsonb_agg(public.bpos__cuenta_json(c.id) order by c.abierta_en)
                            from public.bpos_cuentas c where c.estado = 'abierta'), '[]'::jsonb));
 end $$;
@@ -956,6 +1168,7 @@ declare
 begin
   if v_turno is null then raise exception 'Abre la caja antes de cobrar.'; end if;
   c := public.bpos__cuenta_abierta(p_cuenta);
+  perform public.bpos__abrir_turno_cajero(v_uid, v_turno);
   if p_metodo not in ('efectivo', 'tarjeta', 'transferencia', 'nequi', 'daviplata', 'otro') then
     raise exception 'Medio de pago no válido.';
   end if;
@@ -992,10 +1205,11 @@ end $$;
 -- Si la facturación electrónica está encendida, la cuenta queda 'pendiente' para enviarla a Siigo.
 drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text);
 drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text, text);
+drop function if exists public.bpos_cerrar_cuenta(uuid, text, text, text, text, uuid);
 -- p_cliente: cliente de la base a quien se factura (su nombre, documento y correo completan lo que no venga).
 create or replace function public.bpos_cerrar_cuenta(
   p_cuenta uuid, p_cliente_nombre text default null, p_cliente_doc text default null, p_ref_factura text default null,
-  p_cliente_email text default null, p_cliente uuid default null)
+  p_cliente_email text default null, p_cliente uuid default null, p_fe boolean default null)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir();
@@ -1005,9 +1219,11 @@ declare
   r record;
   v_stock numeric;
   k public.bpos_clientes;
+  v_fe boolean;
 begin
   if v_turno is null then raise exception 'Abre la caja antes de cerrar cuentas.'; end if;
   c := public.bpos__cuenta_abierta(p_cuenta);
+  perform public.bpos__abrir_turno_cajero(v_uid, v_turno);
   select * into k from public.bpos_clientes where id = coalesce(p_cliente, c.cliente_id);
   if not exists (select 1 from public.bpos_items where cuenta_id = c.id and not anulado) then
     raise exception 'La cuenta no tiene productos. Si no se usó, anúlala.';
@@ -1015,6 +1231,10 @@ begin
   select * into t from public.bpos__totales(c.id);
   if t.saldo > 0 then raise exception 'Falta cobrar % en esta cuenta.', t.saldo; end if;
   if t.saldo < 0 then raise exception 'Lo pagado supera el total. Revisa los pagos.'; end if;
+  -- Factura electrónica: apagada por defecto; se emite si el cliente la pidió o si se pagó con datáfono.
+  v_fe := public.bpos__fe_activa() and t.subtotal - t.descuento > 0
+          and (coalesce(p_fe, c.fe_solicitada)
+               or exists (select 1 from public.bpos_pagos where cuenta_id = c.id and not anulado and metodo = 'tarjeta'));
 
   for r in
     select i.producto_id, sum(i.cantidad) as q
@@ -1037,8 +1257,21 @@ begin
          cliente_doc = coalesce(nullif(btrim(coalesce(p_cliente_doc, '')), ''), k.documento, c.cliente_doc),
          cliente_email = coalesce(nullif(lower(btrim(coalesce(p_cliente_email, ''))), ''), k.email, c.cliente_email),
          ref_factura = nullif(btrim(coalesce(p_ref_factura, '')), ''),
-         fe_estado = case when public.bpos__fe_activa() and t.subtotal - t.descuento > 0 then 'pendiente' else 'no_aplica' end
+         fe_solicitada = coalesce(p_fe, c.fe_solicitada),
+         fe_estado = case when v_fe then 'pendiente' else 'no_aplica' end
    where id = c.id;
+  return public.bpos__cuenta_json(c.id);
+end $$;
+
+-- El cliente pide factura electrónica (o ya no la quiere) mientras la cuenta está abierta.
+create or replace function public.bpos_cuenta_fe(p_cuenta uuid, p_fe boolean)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  c public.bpos_cuentas;
+begin
+  c := public.bpos__cuenta_abierta(p_cuenta);
+  update public.bpos_cuentas set fe_solicitada = coalesce(p_fe, false) where id = c.id;
   return public.bpos__cuenta_json(c.id);
 end $$;
 
@@ -1151,7 +1384,7 @@ begin
                           or (c.turno_id is null and c.anulada_en between t.abierto_en and coalesce(t.cerrado_en, now()))
                         else public.bpos__jornada(coalesce(c.cerrada_en, c.anulada_en)) between p_desde and p_hasta end
              order by coalesce(c.cerrada_en, c.anulada_en) desc
-             limit 1000) x), '[]'::jsonb);
+             limit 5000) x), '[]'::jsonb);
 end $$;
 
 -- ---------------------------------------------------------------------
@@ -1169,6 +1402,8 @@ begin
   -- Lo que se canceló mientras la caja estaba cerrada queda en esta caja y sale en su cierre.
   update public.bpos_cancelaciones set turno_id = v_id where turno_id is null;
   perform public.bpos__aud(v_uid, 'abrir_turno', null, jsonb_build_object('base', p_base));
+  -- Quien abre la caja empieza su turno (contó la base).
+  perform public.bpos__abrir_turno_cajero(v_uid, v_id, p_base);
   return public.bpos__turno_resumen(v_id);
 end $$;
 
@@ -1190,6 +1425,7 @@ declare
 begin
   if v_turno is null then raise exception 'Abre la caja primero.'; end if;
   if p_tipo not in ('entrada', 'salida') then raise exception 'Tipo de movimiento no válido.'; end if;
+  perform public.bpos__abrir_turno_cajero(v_uid, v_turno);
   if p_monto is null or p_monto <= 0 then raise exception 'Escribe el valor.'; end if;
   if nullif(btrim(coalesce(p_motivo, '')), '') is null then raise exception 'Escribe el motivo.'; end if;
   if p_tipo = 'salida' and p_monto > (public.bpos__turno_resumen(v_turno)->>'efectivo_esperado')::bigint then
@@ -1213,6 +1449,7 @@ declare
   v_esperado bigint;
   v_res jsonb;
   v_sig uuid;
+  v_tc record;
 begin
   if v_turno is null then raise exception 'No hay una caja abierta.'; end if;
   if p_contado is null or p_contado < 0 then raise exception 'Escribe el efectivo contado.'; end if;
@@ -1221,6 +1458,14 @@ begin
   end if;
   if p_conteo is not null and jsonb_typeof(p_conteo) <> 'object' then raise exception 'Conteo inválido.'; end if;
   perform 1 from public.bpos_turnos where id = v_turno for update;
+  -- Los turnos abiertos se cierran con la caja: el de quien cierra lleva su conteo; los demás, sin conteo.
+  for v_tc in select id, usuario_id from public.bpos_turnos_cajero where caja_id = v_turno and cerrado_en is null loop
+    if v_tc.usuario_id = v_uid then
+      perform public.bpos__cerrar_turno_cajero(v_tc.id, v_uid, p_contado, p_conteo, p_notas);
+    else
+      perform public.bpos__cerrar_turno_cajero(v_tc.id, v_uid, null, null, 'Cerrado con la caja');
+    end if;
+  end loop;
   v_esperado := (public.bpos__turno_resumen(v_turno)->>'efectivo_esperado')::bigint;
   update public.bpos_turnos
      set cerrado_por = v_uid, cerrado_en = now(), efectivo_esperado = v_esperado,
@@ -1234,6 +1479,7 @@ begin
   if p_base_siguiente is not null then
     insert into public.bpos_turnos (abierto_por, base) values (v_uid, p_base_siguiente) returning id into v_sig;
     perform public.bpos__aud(v_uid, 'abrir_turno', null, jsonb_build_object('base', p_base_siguiente));
+    perform public.bpos__abrir_turno_cajero(v_uid, v_sig, p_base_siguiente);
     v_res := v_res || jsonb_build_object('siguiente', public.bpos__turno_resumen(v_sig), 'base_siguiente', p_base_siguiente);
   end if;
   return v_res;
@@ -1376,6 +1622,9 @@ declare
 begin
   if v_nombre is null then raise exception 'Escribe el nombre del producto.'; end if;
   if v_imp not in ('INC', 'IVA', 'EXENTO') then raise exception 'Impuesto no válido.'; end if;
+  if v_imp = 'IVA' and public.bpos__solo_inc() then
+    raise exception 'El negocio solo cobra impoconsumo: usa INC 8 %% o sin impuesto (se cambia en Ajustes → Impuestos).';
+  end if;
   if v_imp = 'EXENTO' then v_pct := 0; end if;
   if coalesce((p->>'precio')::bigint, 0) < 0 then raise exception 'Precio inválido.'; end if;
   if v_codigo is not null and exists (select 1 from public.bpos_productos where codigo = v_codigo and id is distinct from v_id) then
@@ -1442,6 +1691,8 @@ begin
     v_imp := upper(coalesce(nullif(r->>'impuesto', ''), 'INC'));
     if v_imp not in ('INC', 'IVA', 'EXENTO') then v_imp := 'INC'; end if;
     v_pct := case when v_imp = 'EXENTO' then 0 else coalesce(nullif(r->>'impuesto_pct', '')::numeric, case when v_imp = 'IVA' then 19 else 8 end) end;
+    -- Solo impoconsumo: lo que venga con IVA (por ejemplo, desde Siigo) entra como INC 8 %.
+    if v_imp = 'IVA' and public.bpos__solo_inc() then v_imp := 'INC'; v_pct := 8; end if;
     v_cat := null;
     if nullif(btrim(coalesce(r->>'categoria', '')), '') is not null then
       insert into public.bpos_categorias (nombre, area)
@@ -1582,7 +1833,7 @@ create or replace function public.bpos_guardar_config(p_clave text, p_valor json
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare v_uid uuid := public.bpos__exigir(true);
 begin
-  if p_clave not in ('negocio', 'canchas', 'propina_pct', 'descuento_max_cajero_pct', 'papel', 'jornada_corte', 'facturacion') then
+  if p_clave not in ('negocio', 'canchas', 'propina_pct', 'descuento_max_cajero_pct', 'papel', 'jornada_corte', 'facturacion', 'impuestos') then
     raise exception 'Ajuste no válido.';
   end if;
   if p_clave = 'jornada_corte' and coalesce(p_valor #>> '{}', '') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' then
@@ -1872,6 +2123,580 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------
+-- Pagos mixtos: varios medios de pago en un solo paso (todo o nada).
+-- p_pagos: [{"metodo":"efectivo","monto":50000,"recibido":100000}, {"metodo":"nequi","monto":30000,"referencia":"1234"}]
+-- ---------------------------------------------------------------------
+create or replace function public.bpos_pagar_mixto(p_cuenta uuid, p_pagos jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_total bigint := 0;
+  v_saldo bigint;
+  v_efectivo int := 0;
+  v_monto bigint;
+  x jsonb;
+begin
+  perform public.bpos__cuenta_abierta(p_cuenta);
+  if p_pagos is null or jsonb_typeof(p_pagos) <> 'array' or jsonb_array_length(p_pagos) = 0 then
+    raise exception 'Agrega al menos un pago.';
+  end if;
+  if jsonb_array_length(p_pagos) > 8 then raise exception 'Máximo 8 pagos a la vez.'; end if;
+  for x in select value from jsonb_array_elements(p_pagos) loop
+    begin
+      v_monto := (x->>'monto')::bigint;
+    exception when others then v_monto := null;
+    end;
+    if v_monto is null or v_monto <= 0 then raise exception 'Cada pago debe tener un valor.'; end if;
+    v_total := v_total + v_monto;
+    if x->>'metodo' = 'efectivo' then v_efectivo := v_efectivo + 1; end if;
+  end loop;
+  if v_efectivo > 1 then raise exception 'Junta todo el efectivo en un solo pago.'; end if;
+  select saldo into v_saldo from public.bpos__totales(p_cuenta);
+  if v_total > v_saldo then
+    raise exception 'Los pagos suman % y el saldo es %.', public.bpos__pesos(v_total), public.bpos__pesos(v_saldo);
+  end if;
+  for x in select value from jsonb_array_elements(p_pagos) loop
+    perform public.bpos_pagar(p_cuenta, x->>'metodo', (x->>'monto')::bigint,
+                              nullif(x->>'recibido', '')::bigint, nullif(x->>'referencia', ''));
+  end loop;
+  return public.bpos__cuenta_json(p_cuenta);
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Turnos de cajero
+-- ---------------------------------------------------------------------
+-- p_contado: efectivo que contó al recibir la caja (opcional).
+create or replace function public.bpos_abrir_mi_turno(p_contado bigint default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_caja uuid := public.bpos__turno_abierto();
+  v_id uuid;
+begin
+  if v_caja is null then raise exception 'Abre la caja primero.'; end if;
+  if exists (select 1 from public.bpos_turnos_cajero where usuario_id = v_uid and caja_id = v_caja and cerrado_en is null) then
+    raise exception 'Ya tienes un turno abierto.';
+  end if;
+  if p_contado is not null and p_contado < 0 then raise exception 'El efectivo contado no puede ser negativo.'; end if;
+  v_id := public.bpos__abrir_turno_cajero(v_uid, v_caja, p_contado);
+  -- En otra instrucción, para que el resumen ya vea el turno nuevo.
+  return public.bpos__turno_cajero_resumen(v_id);
+end $$;
+
+-- Cierra el turno propio con el conteo del efectivo que entrega.
+create or replace function public.bpos_cerrar_mi_turno(p_contado bigint default null, p_conteo jsonb default null, p_notas text default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_id uuid;
+begin
+  select id into v_id from public.bpos_turnos_cajero where usuario_id = v_uid and cerrado_en is null;
+  if v_id is null then raise exception 'No tienes un turno abierto.'; end if;
+  if p_contado is null or p_contado < 0 then raise exception 'Escribe el efectivo que hay en la caja.'; end if;
+  if p_conteo is not null and jsonb_typeof(p_conteo) <> 'object' then raise exception 'Conteo inválido.'; end if;
+  return public.bpos__cerrar_turno_cajero(v_id, v_uid, p_contado, p_conteo, p_notas);
+end $$;
+
+-- El administrador cierra el turno de otro cajero (por ejemplo, si se le olvidó), sin conteo.
+create or replace function public.bpos_cerrar_turno_cajero(p_turno uuid, p_notas text default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir(true);
+begin
+  return public.bpos__cerrar_turno_cajero(p_turno, v_uid, null, null, coalesce(nullif(btrim(coalesce(p_notas, '')), ''), 'Cerrado por el administrador'));
+end $$;
+
+-- Turnos de una caja (por defecto la abierta).
+drop function if exists public.bpos_turnos_cajero(uuid);
+-- Turnos de una caja (por defecto la abierta) o, para el administrador, de un rango de fechas.
+create or replace function public.bpos_turnos_cajero(p_caja uuid default null, p_desde date default null, p_hasta date default null)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_caja uuid := coalesce(p_caja, public.bpos__turno_abierto());
+begin
+  if p_desde is not null or p_hasta is not null then
+    perform public.bpos__exigir(true);
+    if p_desde is null or p_hasta is null or p_hasta < p_desde then raise exception 'Revisa el rango de fechas.'; end if;
+    if p_hasta - p_desde > 400 then raise exception 'El rango máximo es de 400 días.'; end if;
+    return coalesce((select jsonb_agg(coalesce(tc.resumen, public.bpos__turno_cajero_resumen(tc.id)) order by tc.abierto_en)
+                       from public.bpos_turnos_cajero tc
+                      where public.bpos__jornada(tc.abierto_en) between p_desde and p_hasta), '[]'::jsonb);
+  end if;
+  return coalesce((select jsonb_agg(coalesce(tc.resumen, public.bpos__turno_cajero_resumen(tc.id)) order by tc.abierto_en)
+                     from public.bpos_turnos_cajero tc where tc.caja_id = v_caja), '[]'::jsonb);
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Gastos (administrador)
+-- ---------------------------------------------------------------------
+create or replace function public.bpos__categoria_gasto(p text)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select case p when 'nomina' then 'Nómina' when 'arriendo' then 'Arriendo' when 'servicios' then 'Servicios públicos'
+                when 'proveedores' then 'Proveedores y compras' when 'mantenimiento' then 'Mantenimiento'
+                when 'impuestos' then 'Impuestos' when 'publicidad' then 'Publicidad' else 'Otros gastos' end
+$$;
+
+create or replace function public.bpos__gasto_json(p_id uuid)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  select (to_jsonb(g) - 'mov_caja_id') || jsonb_build_object(
+           'categoria_nombre', public.bpos__categoria_gasto(g.categoria),
+           'por', (select nombre from public.bpos_usuarios where user_id = g.creado_por),
+           'anulado_por_nombre', (select nombre from public.bpos_usuarios where user_id = g.anulado_por),
+           'caja', t.numero, 'caja_abierta', t.id is not null and t.cerrado_en is null)
+    from public.bpos_gastos g
+    left join public.bpos_mov_caja m on m.id = g.mov_caja_id
+    left join public.bpos_turnos t on t.id = m.turno_id
+   where g.id = p_id
+$$;
+
+-- Crea o edita un gasto. medio 'caja' = se pagó con el efectivo de la caja abierta: sale como salida de caja.
+create or replace function public.bpos_guardar_gasto(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_hoy date := (now() at time zone 'America/Bogota')::date;
+  v_id uuid;
+  v_fecha date;
+  v_cat text := p->>'categoria';
+  v_desc text := left(regexp_replace(btrim(coalesce(p->>'descripcion', '')), '\s+', ' ', 'g'), 200);
+  v_benef text := nullif(left(btrim(coalesce(p->>'beneficiario', '')), 120), '');
+  v_valor bigint;
+  v_medio text := coalesce(nullif(p->>'medio', ''), 'transferencia');
+  v_ref text := nullif(left(btrim(coalesce(p->>'referencia', '')), 80), '');
+  v_caja uuid;
+  v_mov uuid;
+  v_det jsonb;
+  g public.bpos_gastos;
+begin
+  begin
+    v_id := nullif(p->>'id', '')::uuid;
+  exception when others then raise exception 'Gasto no encontrado.';
+  end;
+  begin
+    v_fecha := coalesce(nullif(p->>'fecha', '')::date, v_hoy);
+  exception when others then raise exception 'Revisa la fecha.';
+  end;
+  if v_fecha < date '2020-01-01' or v_fecha > v_hoy + 60 then raise exception 'Revisa la fecha.'; end if;
+  if v_cat is null or v_cat not in ('nomina', 'arriendo', 'servicios', 'proveedores', 'mantenimiento', 'impuestos', 'publicidad', 'otros') then
+    raise exception 'Elige la categoría del gasto.';
+  end if;
+  if v_desc = '' then raise exception 'Escribe qué se pagó.'; end if;
+  begin
+    v_valor := (p->>'valor')::bigint;
+  exception when others then v_valor := null;
+  end;
+  if v_valor is null or v_valor <= 0 then raise exception 'Escribe el valor del gasto.'; end if;
+  if v_medio not in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'otro') then raise exception 'Medio de pago no válido.'; end if;
+  -- Nómina: a quién, qué periodo, devengado y deducciones. El valor del gasto es lo que se le pagó.
+  if v_cat = 'nomina' and jsonb_typeof(p->'detalle') = 'object' then
+    begin
+      v_det := jsonb_strip_nulls(jsonb_build_object(
+        'tipo', case when p->'detalle'->>'tipo' in ('pago', 'seguridad_social', 'prestaciones', 'liquidacion')
+                     then p->'detalle'->>'tipo' else 'pago' end,
+        'empleado', nullif(left(btrim(coalesce(p->'detalle'->>'empleado', '')), 120), ''),
+        'cargo', nullif(left(btrim(coalesce(p->'detalle'->>'cargo', '')), 80), ''),
+        'periodo', nullif(left(btrim(coalesce(p->'detalle'->>'periodo', '')), 80), ''),
+        'dias', nullif(p->'detalle'->>'dias', '')::numeric,
+        'devengado', nullif(p->'detalle'->>'devengado', '')::bigint,
+        'deducciones', nullif(p->'detalle'->>'deducciones', '')::bigint));
+    exception when others then raise exception 'Revisa los valores de la nómina.';
+    end;
+    if coalesce((v_det->>'devengado')::bigint, 0) < 0 or coalesce((v_det->>'deducciones')::bigint, 0) < 0 then
+      raise exception 'Revisa los valores de la nómina.';
+    end if;
+    v_benef := coalesce(v_benef, v_det->>'empleado');
+  end if;
+
+  if v_id is null then
+    if v_medio = 'caja' then
+      v_caja := public.bpos__turno_abierto();
+      if v_caja is null then raise exception 'Para pagarlo con el efectivo de la caja, la caja debe estar abierta.'; end if;
+      if v_valor > public.bpos__efectivo_caja(v_caja) then
+        raise exception 'En la caja debería haber %: no alcanza para este gasto.', public.bpos__pesos(public.bpos__efectivo_caja(v_caja));
+      end if;
+      insert into public.bpos_mov_caja (turno_id, tipo, monto, motivo, creado_por)
+      values (v_caja, 'salida', v_valor, left('Gasto · ' || public.bpos__categoria_gasto(v_cat) || ': ' || v_desc, 200), v_uid)
+      returning id into v_mov;
+    end if;
+    insert into public.bpos_gastos (fecha, categoria, descripcion, beneficiario, valor, medio, referencia, mov_caja_id, creado_por, detalle)
+    values (v_fecha, v_cat, v_desc, v_benef, v_valor, v_medio, v_ref, v_mov, v_uid, v_det)
+    returning id into v_id;
+    perform public.bpos__aud(v_uid, 'crear_gasto', null, jsonb_build_object('gasto', v_id, 'categoria', v_cat, 'valor', v_valor, 'medio', v_medio));
+  else
+    select * into g from public.bpos_gastos where id = v_id for update;
+    if not found then raise exception 'Gasto no encontrado.'; end if;
+    if g.anulado then raise exception 'Ese gasto está anulado.'; end if;
+    if (g.medio = 'caja' or v_medio = 'caja') and (g.medio is distinct from v_medio or g.valor <> v_valor) then
+      raise exception 'Un gasto pagado con el efectivo de la caja no cambia de valor ni de medio: anúlalo y regístralo de nuevo.';
+    end if;
+    update public.bpos_gastos
+       set fecha = v_fecha, categoria = v_cat, descripcion = v_desc, beneficiario = v_benef, valor = v_valor,
+           medio = v_medio, referencia = v_ref, detalle = v_det
+     where id = v_id;
+    perform public.bpos__aud(v_uid, 'editar_gasto', null, jsonb_build_object('gasto', v_id, 'antes', to_jsonb(g)));
+  end if;
+  return public.bpos__gasto_json(v_id);
+end $$;
+
+-- Anula un gasto. Si salió del efectivo de una caja que sigue abierta, el dinero vuelve a la caja (entrada).
+create or replace function public.bpos_anular_gasto(p_gasto uuid, p_motivo text)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  g public.bpos_gastos;
+  v_caja uuid;
+  v_abierta boolean;
+begin
+  if length(btrim(coalesce(p_motivo, ''))) < 5 then raise exception 'Escribe por qué se anula el gasto.'; end if;
+  select * into g from public.bpos_gastos where id = p_gasto for update;
+  if not found then raise exception 'Gasto no encontrado.'; end if;
+  if g.anulado then raise exception 'Ese gasto ya está anulado.'; end if;
+  if g.mov_caja_id is not null then
+    select t.id, t.cerrado_en is null into v_caja, v_abierta
+      from public.bpos_mov_caja m join public.bpos_turnos t on t.id = m.turno_id where m.id = g.mov_caja_id;
+    if v_abierta then
+      insert into public.bpos_mov_caja (turno_id, tipo, monto, motivo, creado_por)
+      values (v_caja, 'entrada', g.valor, left('Anulación de gasto · ' || g.descripcion, 200), v_uid);
+    end if;
+  end if;
+  update public.bpos_gastos set anulado = true, anulado_por = v_uid, anulado_en = now(), anulado_motivo = btrim(p_motivo)
+   where id = g.id;
+  perform public.bpos__aud(v_uid, 'anular_gasto', null, jsonb_build_object('gasto', g.id, 'valor', g.valor, 'motivo', btrim(p_motivo)));
+  return public.bpos__gasto_json(g.id);
+end $$;
+
+-- Gastos de un rango de fechas, total por categoría y ventas del mismo rango (para ver ventas menos gastos).
+create or replace function public.bpos_gastos(p_desde date, p_hasta date)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir(true);
+begin
+  if p_desde is null or p_hasta is null or p_hasta < p_desde then raise exception 'Revisa el rango de fechas.'; end if;
+  if p_hasta - p_desde > 400 then raise exception 'El rango máximo es de 400 días.'; end if;
+  return jsonb_build_object(
+    'desde', p_desde, 'hasta', p_hasta,
+    'gastos', coalesce((select jsonb_agg(public.bpos__gasto_json(g.id) order by g.fecha desc, g.creado_en desc)
+                          from public.bpos_gastos g where g.fecha between p_desde and p_hasta), '[]'::jsonb),
+    'total', (select coalesce(sum(valor), 0) from public.bpos_gastos where not anulado and fecha between p_desde and p_hasta),
+    'por_categoria', coalesce((select jsonb_object_agg(categoria, v) from (
+                                 select categoria, sum(valor)::bigint as v from public.bpos_gastos
+                                  where not anulado and fecha between p_desde and p_hasta group by categoria) x), '{}'::jsonb),
+    'ventas_netas', (select coalesce(sum(coalesce(s.sub, 0) - least(c.descuento, coalesce(s.sub, 0))), 0)::bigint
+                       from public.bpos_cuentas c
+                       left join lateral (select sum(coalesce(i.importe_manual, round(i.precio * i.cantidad))) as sub
+                                            from public.bpos_items i where i.cuenta_id = c.id and not i.anulado) s on true
+                      where c.estado = 'pagada' and public.bpos__jornada(c.cerrada_en) between p_desde and p_hasta),
+    'propinas', (select coalesce(sum(propina), 0) from public.bpos_cuentas
+                  where estado = 'pagada' and public.bpos__jornada(cerrada_en) between p_desde and p_hasta));
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Compras: facturas de proveedores (administrador)
+-- Los renglones con producto suben existencias y actualizan el costo
+-- (con impuestos y descuento repartidos: el negocio no descuenta IVA).
+-- ---------------------------------------------------------------------
+create or replace function public.bpos__compra_json(p_id uuid)
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  select (to_jsonb(c) - 'mov_caja_id') || jsonb_build_object(
+           'items', coalesce((select jsonb_agg(jsonb_build_object(
+                        'id', i.id, 'producto_id', i.producto_id, 'codigo', p.codigo, 'descripcion', i.descripcion,
+                        'cantidad', i.cantidad, 'empaque', i.empaque, 'unidades', i.cantidad * i.empaque,
+                        'costo_unit', i.costo_unit, 'total', i.total) order by i.orden)
+                       from public.bpos_compras_items i left join public.bpos_productos p on p.id = i.producto_id
+                      where i.compra_id = c.id), '[]'::jsonb),
+           'por', (select nombre from public.bpos_usuarios where user_id = c.creado_por),
+           'anulado_por_nombre', (select nombre from public.bpos_usuarios where user_id = c.anulado_por),
+           'caja', t.numero, 'caja_abierta', t.id is not null and t.cerrado_en is null)
+    from public.bpos_compras c
+    left join public.bpos_mov_caja m on m.id = c.mov_caja_id
+    left join public.bpos_turnos t on t.id = m.turno_id
+   where c.id = p_id
+$$;
+
+-- Saca de la caja abierta el pago de una compra.
+create or replace function public.bpos__salida_caja(p_uid uuid, p_valor bigint, p_motivo text)
+returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_caja uuid := public.bpos__turno_abierto();
+  v_mov uuid;
+begin
+  if v_caja is null then raise exception 'Para pagarlo con el efectivo de la caja, la caja debe estar abierta.'; end if;
+  if p_valor > public.bpos__efectivo_caja(v_caja) then
+    raise exception 'En la caja debería haber %: no alcanza.', public.bpos__pesos(public.bpos__efectivo_caja(v_caja));
+  end if;
+  insert into public.bpos_mov_caja (turno_id, tipo, monto, motivo, creado_por)
+  values (v_caja, 'salida', p_valor, left(p_motivo, 200), p_uid) returning id into v_mov;
+  return v_mov;
+end $$;
+
+-- Registra una factura de compra; con id solo corrige los datos de la factura (no los renglones).
+create or replace function public.bpos_guardar_compra(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_hoy date := (now() at time zone 'America/Bogota')::date;
+  v_id uuid;
+  v_fecha date;
+  v_vence date;
+  v_prov text := left(regexp_replace(btrim(coalesce(p->>'proveedor', '')), '\s+', ' ', 'g'), 120);
+  v_nit text := nullif(left(regexp_replace(btrim(coalesce(p->>'proveedor_nit', '')), '\s+', '', 'g'), 30), '');
+  v_fact text := nullif(left(btrim(coalesce(p->>'factura', '')), 40), '');
+  v_ref text := nullif(left(btrim(coalesce(p->>'referencia', '')), 80), '');
+  v_notas text := nullif(left(btrim(coalesce(p->>'notas', '')), 300), '');
+  v_medio text := coalesce(nullif(p->>'medio', ''), 'transferencia');
+  v_desc bigint;
+  v_imp bigint;
+  v_sub bigint := 0;
+  v_total bigint;
+  v_n int := 0;
+  v_mov uuid;
+  v_otra bigint;
+  v_stock numeric;
+  r record;
+  x public.bpos_compras;
+begin
+  begin
+    v_id := nullif(p->>'id', '')::uuid;
+    v_fecha := coalesce(nullif(p->>'fecha', '')::date, v_hoy);
+    v_vence := nullif(p->>'vence', '')::date;
+    v_desc := coalesce(nullif(p->>'descuento', '')::bigint, 0);
+    v_imp := coalesce(nullif(p->>'impuestos', '')::bigint, 0);
+  exception when others then raise exception 'Revisa la fecha y los valores de la factura.';
+  end;
+  if v_fecha < date '2020-01-01' or v_fecha > v_hoy + 1 then raise exception 'Revisa la fecha de la factura.'; end if;
+  if v_prov = '' then raise exception 'Escribe el proveedor.'; end if;
+  if v_desc < 0 or v_imp < 0 then raise exception 'Revisa los valores de la factura.'; end if;
+  if v_medio not in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'credito', 'otro') then raise exception 'Medio de pago no válido.'; end if;
+  -- La misma factura del mismo proveedor no se registra dos veces.
+  if v_fact is not null then
+    select numero into v_otra from public.bpos_compras
+     where not anulado and lower(factura) = lower(v_fact) and id is distinct from v_id
+       and (lower(proveedor) = lower(v_prov) or (v_nit is not null and proveedor_nit = v_nit)) limit 1;
+    if found then raise exception 'Esa factura ya está registrada (compra N° %).', v_otra; end if;
+  end if;
+
+  if v_id is not null then
+    select * into x from public.bpos_compras where id = v_id for update;
+    if not found then raise exception 'Compra no encontrada.'; end if;
+    if x.anulado then raise exception 'Esa compra está anulada.'; end if;
+    update public.bpos_compras
+       set fecha = v_fecha, proveedor = v_prov, proveedor_nit = v_nit, factura = v_fact, referencia = v_ref, notas = v_notas,
+           vence = case when pagada then null else v_vence end
+     where id = v_id;
+    perform public.bpos__aud(v_uid, 'editar_compra', null, jsonb_build_object('compra', v_id, 'antes', to_jsonb(x)));
+    return public.bpos__compra_json(v_id);
+  end if;
+
+  if jsonb_typeof(p->'items') <> 'array' or jsonb_array_length(p->'items') = 0 then
+    raise exception 'Agrega los productos o conceptos de la factura.';
+  end if;
+  if jsonb_array_length(p->'items') > 200 then raise exception 'Máximo 200 renglones por factura.'; end if;
+  create temp table if not exists bpos_tmp_compra (n int, producto_id uuid, descripcion text, cantidad numeric, empaque numeric, costo_unit bigint, total bigint) on commit drop;
+  truncate pg_temp.bpos_tmp_compra;
+  for r in select e.value as v, e.ordinality as n from jsonb_array_elements(p->'items') with ordinality e loop
+    declare
+      v_prod uuid;
+      v_q numeric;
+      v_emp numeric;
+      v_cu bigint;
+      v_d text;
+    begin
+      begin
+        v_prod := nullif(r.v->>'producto_id', '')::uuid;
+        v_q := (r.v->>'cantidad')::numeric;
+        v_emp := coalesce(nullif(r.v->>'empaque', '')::numeric, 1);
+        v_cu := round((r.v->>'costo_unit')::numeric)::bigint;
+      exception when others then raise exception 'Revisa el renglón %.', r.n;
+      end;
+      if v_q is null or v_q <= 0 or v_emp <= 0 or v_cu is null or v_cu < 0 then raise exception 'Revisa cantidad y costo del renglón %.', r.n; end if;
+      v_d := left(btrim(coalesce(r.v->>'descripcion', '')), 160);
+      if v_prod is not null then
+        select coalesce(nullif(v_d, ''), nombre) into v_d from public.bpos_productos where id = v_prod;
+        if not found then raise exception 'El producto del renglón % no existe.', r.n; end if;
+      end if;
+      if coalesce(v_d, '') = '' then raise exception 'Escribe qué se compró en el renglón %.', r.n; end if;
+      insert into pg_temp.bpos_tmp_compra values (r.n, v_prod, v_d, v_q, v_emp, v_cu, round(v_q * v_cu)::bigint);
+    end;
+  end loop;
+  select coalesce(sum(total), 0), count(*) into v_sub, v_n from pg_temp.bpos_tmp_compra;
+  if v_desc > v_sub then raise exception 'El descuento no puede ser mayor que el subtotal.'; end if;
+  v_total := v_sub - v_desc + v_imp;
+  if v_total <= 0 then raise exception 'El total de la factura debe ser mayor que 0.'; end if;
+
+  if v_medio = 'caja' then
+    v_mov := public.bpos__salida_caja(v_uid, v_total,
+               'Compra · ' || v_prov || coalesce(' · Fact. ' || v_fact, ''));
+  end if;
+  insert into public.bpos_compras (fecha, proveedor, proveedor_nit, factura, subtotal, descuento, impuestos, total, medio,
+                                   pagada, vence, pagada_en, pago_medio, referencia, notas, mov_caja_id, creado_por)
+  values (v_fecha, v_prov, v_nit, v_fact, v_sub, v_desc, v_imp, v_total, v_medio,
+          v_medio <> 'credito', case when v_medio = 'credito' then v_vence end,
+          case when v_medio <> 'credito' then v_fecha end, case when v_medio <> 'credito' then v_medio end,
+          v_ref, v_notas, v_mov, v_uid)
+  returning id into v_id;
+  insert into public.bpos_compras_items (compra_id, producto_id, descripcion, cantidad, empaque, costo_unit, total, orden)
+  select v_id, producto_id, descripcion, cantidad, empaque, costo_unit, total, n from pg_temp.bpos_tmp_compra;
+
+  -- Inventario: existencias y costo por unidad de venta (impuestos y descuento repartidos)
+  for r in
+    select producto_id, sum(cantidad * empaque) as unidades,
+           round(sum(total)::numeric * v_total / nullif(v_sub, 0) / nullif(sum(cantidad * empaque), 0))::bigint as costo
+      from pg_temp.bpos_tmp_compra where producto_id is not null group by producto_id
+  loop
+    update public.bpos_productos
+       set stock = stock + r.unidades, costo = coalesce(r.costo, costo), controla_stock = true, actualizado_en = now()
+     where id = r.producto_id returning stock into v_stock;
+    insert into public.bpos_mov_stock (producto_id, tipo, cantidad, stock_resultante, costo_unit, motivo, creado_por, compra_id)
+    values (r.producto_id, 'entrada', r.unidades, v_stock, r.costo,
+            left('Compra N° ' || (select numero from public.bpos_compras where id = v_id) || ' · ' || v_prov, 200), v_uid, v_id);
+  end loop;
+  perform public.bpos__aud(v_uid, 'crear_compra', null, jsonb_build_object('compra', v_id, 'proveedor', v_prov, 'total', v_total, 'medio', v_medio));
+  return public.bpos__compra_json(v_id);
+end $$;
+
+-- Pagar una compra que quedó a crédito.
+create or replace function public.bpos_pagar_compra(p_compra uuid, p_medio text, p_referencia text default null, p_fecha date default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_hoy date := (now() at time zone 'America/Bogota')::date;
+  x public.bpos_compras;
+  v_mov uuid;
+begin
+  select * into x from public.bpos_compras where id = p_compra for update;
+  if not found then raise exception 'Compra no encontrada.'; end if;
+  if x.anulado then raise exception 'Esa compra está anulada.'; end if;
+  if x.pagada then raise exception 'Esa compra ya está pagada.'; end if;
+  if p_medio is null or p_medio not in ('caja', 'transferencia', 'efectivo', 'tarjeta', 'otro') then raise exception 'Elige cómo se pagó.'; end if;
+  if p_fecha is not null and (p_fecha < x.fecha or p_fecha > v_hoy) then raise exception 'Revisa la fecha del pago.'; end if;
+  if p_medio = 'caja' then
+    v_mov := public.bpos__salida_caja(v_uid, x.total, 'Pago compra · ' || x.proveedor || coalesce(' · Fact. ' || x.factura, ''));
+  end if;
+  update public.bpos_compras
+     set pagada = true, pagada_en = coalesce(p_fecha, v_hoy), pago_medio = p_medio, mov_caja_id = coalesce(v_mov, mov_caja_id),
+         referencia = coalesce(nullif(left(btrim(coalesce(p_referencia, '')), 80), ''), referencia)
+   where id = x.id;
+  perform public.bpos__aud(v_uid, 'pagar_compra', null, jsonb_build_object('compra', x.id, 'total', x.total, 'medio', p_medio));
+  return public.bpos__compra_json(x.id);
+end $$;
+
+-- Anula una compra: devuelve las existencias y, si salió de una caja que sigue abierta, el dinero.
+create or replace function public.bpos_anular_compra(p_compra uuid, p_motivo text)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  x public.bpos_compras;
+  r record;
+  v_stock numeric;
+  v_caja uuid;
+  v_abierta boolean;
+begin
+  if length(btrim(coalesce(p_motivo, ''))) < 5 then raise exception 'Escribe por qué se anula la compra.'; end if;
+  select * into x from public.bpos_compras where id = p_compra for update;
+  if not found then raise exception 'Compra no encontrada.'; end if;
+  if x.anulado then raise exception 'Esa compra ya está anulada.'; end if;
+  for r in
+    select producto_id, sum(cantidad * empaque) as unidades from public.bpos_compras_items
+     where compra_id = x.id and producto_id is not null group by producto_id
+  loop
+    update public.bpos_productos set stock = stock - r.unidades, actualizado_en = now()
+     where id = r.producto_id returning stock into v_stock;
+    insert into public.bpos_mov_stock (producto_id, tipo, cantidad, stock_resultante, motivo, creado_por, compra_id)
+    values (r.producto_id, 'ajuste', -r.unidades, v_stock, left('Anulación compra N° ' || x.numero || ' · ' || btrim(p_motivo), 200), v_uid, x.id);
+  end loop;
+  if x.mov_caja_id is not null then
+    select t.id, t.cerrado_en is null into v_caja, v_abierta
+      from public.bpos_mov_caja m join public.bpos_turnos t on t.id = m.turno_id where m.id = x.mov_caja_id;
+    if v_abierta then
+      insert into public.bpos_mov_caja (turno_id, tipo, monto, motivo, creado_por)
+      values (v_caja, 'entrada', x.total, left('Anulación de compra · ' || x.proveedor, 200), v_uid);
+    end if;
+  end if;
+  update public.bpos_compras set anulado = true, anulado_por = v_uid, anulado_en = now(), anulado_motivo = btrim(p_motivo)
+   where id = x.id;
+  perform public.bpos__aud(v_uid, 'anular_compra', null, jsonb_build_object('compra', x.id, 'total', x.total, 'motivo', btrim(p_motivo)));
+  return public.bpos__compra_json(x.id);
+end $$;
+
+-- Compras de un rango de fechas, totales, cuentas por pagar y proveedores conocidos.
+create or replace function public.bpos_compras(p_desde date, p_hasta date)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare v_uid uuid := public.bpos__exigir(true);
+begin
+  if p_desde is null or p_hasta is null or p_hasta < p_desde then raise exception 'Revisa el rango de fechas.'; end if;
+  if p_hasta - p_desde > 400 then raise exception 'El rango máximo es de 400 días.'; end if;
+  return jsonb_build_object(
+    'desde', p_desde, 'hasta', p_hasta,
+    'compras', coalesce((select jsonb_agg(public.bpos__compra_json(c.id) order by c.fecha desc, c.numero desc)
+                           from public.bpos_compras c where c.fecha between p_desde and p_hasta), '[]'::jsonb),
+    'total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and fecha between p_desde and p_hasta),
+    'impuestos', (select coalesce(sum(impuestos), 0) from public.bpos_compras where not anulado and fecha between p_desde and p_hasta),
+    'por_proveedor', coalesce((select jsonb_agg(x order by x.total desc) from (
+                       select proveedor, max(proveedor_nit) as nit, count(*) as facturas, sum(total)::bigint as total
+                         from public.bpos_compras where not anulado and fecha between p_desde and p_hasta
+                        group by proveedor) x), '[]'::jsonb),
+    -- Por pagar: todas las compras a crédito pendientes, de cualquier fecha
+    'por_pagar', coalesce((select jsonb_agg(public.bpos__compra_json(c.id) order by c.vence nulls last, c.fecha)
+                             from public.bpos_compras c where not c.anulado and not c.pagada), '[]'::jsonb),
+    'por_pagar_total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and not pagada),
+    'proveedores', coalesce((select jsonb_agg(x order by x.ultima desc) from (
+                     select distinct on (lower(proveedor)) proveedor as nombre, proveedor_nit as nit, fecha as ultima
+                       from public.bpos_compras where not anulado order by lower(proveedor), fecha desc limit 300) x), '[]'::jsonb));
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Resultado del periodo (administrador): ventas sin impuestos, impoconsumo
+-- por pagar, compras, gastos y lo que queda. Por mes si el rango es largo.
+-- ---------------------------------------------------------------------
+create or replace function public.bpos__resultado_rango(p_desde date, p_hasta date)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_rep jsonb := public.bpos_reporte(p_desde, p_hasta, null);
+  v_imp bigint;
+  v_inc bigint;
+  v_ventas bigint := (v_rep->>'ventas_netas')::bigint;
+  v_compras bigint;
+  v_gastos bigint;
+begin
+  select coalesce(sum((x->>'valor')::bigint), 0), coalesce(sum((x->>'valor')::bigint) filter (where x->>'impuesto' = 'INC'), 0)
+    into v_imp, v_inc from jsonb_array_elements(v_rep->'impuestos') x;
+  select coalesce(sum(total), 0) into v_compras from public.bpos_compras where not anulado and fecha between p_desde and p_hasta;
+  select coalesce(sum(valor), 0) into v_gastos from public.bpos_gastos where not anulado and fecha between p_desde and p_hasta;
+  return jsonb_build_object(
+    'desde', p_desde, 'hasta', p_hasta, 'cuentas', (v_rep->>'cuentas')::int,
+    'ventas', v_ventas, 'impuestos', v_imp, 'impoconsumo', v_inc, 'ventas_sin_impuestos', v_ventas - v_imp,
+    'propinas', (v_rep->>'propinas')::bigint, 'descuentos', (v_rep->>'descuentos')::bigint,
+    'por_metodo', v_rep->'por_metodo',
+    'compras', v_compras, 'gastos', v_gastos,
+    'gastos_por_categoria', coalesce((select jsonb_object_agg(categoria, v) from (
+                              select categoria, sum(valor)::bigint as v from public.bpos_gastos
+                               where not anulado and fecha between p_desde and p_hasta group by categoria) x), '{}'::jsonb),
+    'resultado', v_ventas - v_imp - v_compras - v_gastos);
+end $$;
+
+create or replace function public.bpos_resultado(p_desde date, p_hasta date)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v jsonb;
+  v_mes date;
+  v_meses jsonb := '[]'::jsonb;
+begin
+  if p_desde is null or p_hasta is null or p_hasta < p_desde then raise exception 'Revisa el rango de fechas.'; end if;
+  if p_hasta - p_desde > 400 then raise exception 'El rango máximo es de 400 días.'; end if;
+  v := public.bpos__resultado_rango(p_desde, p_hasta);
+  if date_trunc('month', p_desde) <> date_trunc('month', p_hasta) then
+    v_mes := date_trunc('month', p_desde)::date;
+    while v_mes <= p_hasta loop
+      v_meses := v_meses || jsonb_build_array(public.bpos__resultado_rango(greatest(v_mes, p_desde),
+                                                least((v_mes + interval '1 month - 1 day')::date, p_hasta)));
+      v_mes := (v_mes + interval '1 month')::date;
+    end loop;
+  end if;
+  return v || jsonb_build_object('por_mes', v_meses,
+    'por_pagar_total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and not pagada));
+end $$;
+
+-- ---------------------------------------------------------------------
 -- Permisos de las funciones: solo usuarios autenticados, y las internas
 -- (bpos__*) para nadie.
 -- ---------------------------------------------------------------------
@@ -1902,8 +2727,23 @@ insert into public.bpos_config (clave, valor) values
   ('descuento_max_cajero_pct', '10'),
   ('papel', '"80"'),
   ('jornada_corte', '"06:00"'),
+  ('impuestos', '{"solo_inc":true}'),
   ('facturacion', '{"activa":false,"proveedor":"siigo","consumidor_final":"222222222222","precios_con_impuesto":true,"enviar_dian":true,"enviar_correo":true,"crear_clientes":true,"ciudad":{"pais":"Co","departamento":"13","ciudad":"13001"},"impuestos":{},"pagos":{},"codigos_area":{}}')
 on conflict (clave) do nothing;
+
+-- v6: el negocio solo cobra impoconsumo. Una sola vez: los productos con IVA pasan a INC 8 %
+-- (y las líneas de cuentas todavía abiertas). Queda marcado para no repetirlo.
+do $$
+begin
+  if public.bpos__solo_inc()
+     and not coalesce((select (valor->>'migrado_inc')::boolean from public.bpos_config where clave = 'impuestos'), false) then
+    update public.bpos_productos set impuesto = 'INC', impuesto_pct = 8 where impuesto = 'IVA';
+    update public.bpos_items i set impuesto = 'INC', impuesto_pct = 8
+      from public.bpos_cuentas c where c.id = i.cuenta_id and c.estado = 'abierta' and i.impuesto = 'IVA';
+    insert into public.bpos_config (clave, valor) values ('impuestos', '{"solo_inc":true,"migrado_inc":true}')
+    on conflict (clave) do update set valor = public.bpos_config.valor || '{"migrado_inc":true}', actualizado_en = now();
+  end if;
+end $$;
 
 insert into public.bpos_categorias (nombre, area, color, orden) values
   ('Canchas y clases', 'canchas', '#0C3B45', 1),
@@ -1921,13 +2761,13 @@ select v.codigo, v.nombre, (select id from public.bpos_categorias where nombre =
        v.stock_ctrl, v.stock, v.minimo, v.libre, v.cancha, v.orden
 from (values
   -- Canchas y clases (tarifas del club)
-  ('CAN-001', 'Alquiler de cancha',          'Canchas y clases', 0,      'IVA', 19::numeric, false, 0::numeric, 0::numeric, true,  true,  1),
-  ('CAN-010', 'Clase con profesor',          'Canchas y clases', 150000, 'IVA', 19, false, 0, 0, false, false, 2),
-  ('CAN-011', 'Alumno adicional en clase',   'Canchas y clases', 20000,  'IVA', 19, false, 0, 0, false, false, 3),
-  ('CAN-020', 'Alquiler de pala',            'Canchas y clases', 15000,  'IVA', 19, false, 0, 0, false, false, 4),
-  ('TIE-001', 'Tubo de bolas ODEA',          'Pro shop',         40000,  'IVA', 19, true, 0, 6, false, false, 1),
-  ('TIE-002', 'Tubo de bolas Adidas',        'Pro shop',         50000,  'IVA', 19, true, 0, 4, false, false, 2),
-  ('TIE-010', 'Overgrip',                    'Pro shop',         12000,  'IVA', 19, true, 0, 10, false, false, 3),
+  ('CAN-001', 'Alquiler de cancha',          'Canchas y clases', 0,      'INC', 8::numeric, false, 0::numeric, 0::numeric, true,  true,  1),
+  ('CAN-010', 'Clase con profesor',          'Canchas y clases', 150000, 'INC', 8,  false, 0, 0, false, false, 2),
+  ('CAN-011', 'Alumno adicional en clase',   'Canchas y clases', 20000,  'INC', 8,  false, 0, 0, false, false, 3),
+  ('CAN-020', 'Alquiler de pala',            'Canchas y clases', 15000,  'INC', 8,  false, 0, 0, false, false, 4),
+  ('TIE-001', 'Tubo de bolas ODEA',          'Pro shop',         40000,  'INC', 8,  true, 0, 6, false, false, 1),
+  ('TIE-002', 'Tubo de bolas Adidas',        'Pro shop',         50000,  'INC', 8,  true, 0, 4, false, false, 2),
+  ('TIE-010', 'Overgrip',                    'Pro shop',         12000,  'INC', 8,  true, 0, 10, false, false, 3),
   -- Bar (precios de ejemplo: reemplázalos con tu carta)
   ('BAR-001', 'Cerveza nacional',            'Cervezas',         8000,   'INC', 8, true, 0, 24, false, false, 1),
   ('BAR-002', 'Cerveza importada',           'Cervezas',         12000,  'INC', 8, true, 0, 12, false, false, 2),

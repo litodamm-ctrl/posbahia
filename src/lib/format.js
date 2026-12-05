@@ -53,6 +53,6 @@ export function parseNumero(v) {
   return Number(s);
 }
 export const metodoNombre = {
-  efectivo: 'Efectivo', tarjeta: 'Tarjeta', transferencia: 'Transferencia', nequi: 'Nequi', daviplata: 'Daviplata', otro: 'Otro',
+  efectivo: 'Efectivo', tarjeta: 'Datáfono', transferencia: 'Transferencia', nequi: 'Nequi', daviplata: 'Daviplata', otro: 'Otro',
 };
 export const areaNombre = { bar: 'Bar', cafeteria: 'Cafetería', canchas: 'Canchas y clases', tienda: 'Pro shop', otros: 'Otros' };

@@ -235,8 +235,10 @@ test('reportes e importación solo para administrador', async () => {
   assert.equal(rep.propinas, 11800);
   assert.equal(rep.por_metodo.tarjeta, 129800);
   assert.equal(rep.por_area.find((a) => a.area === 'canchas').total, 100000);
-  const iva = rep.impuestos.find((i) => i.impuesto === 'IVA');
-  assert.equal(iva.valor, 100000 - Math.round(100000 / 1.19));
+  // Solo impoconsumo: la cancha también va con INC 8 %
+  assert.equal(rep.impuestos.find((i) => i.impuesto === 'IVA'), undefined);
+  const inc = rep.impuestos.find((i) => i.impuesto === 'INC');
+  assert.equal(inc.valor, (18000 - Math.round(18000 / 1.08)) + (100000 - Math.round(100000 / 1.08)));
   const det = await rpc('bpos_ventas_detalle', { p_desde: hoy, p_hasta: hoy });
   assert.equal(det.length, 2);
   const cerradas = await rpc('bpos_cuentas_cerradas', { p_desde: hoy, p_hasta: hoy });
@@ -444,11 +446,11 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   await rechaza(rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: { activa: true } }), /tipo de documento/);
   await rpc('bpos_abrir_turno', { p_base: 0 });
 
-  const vender = async (nombre) => {
+  const vender = async (nombre, fe) => {
     let c = await rpc('bpos_abrir_cuenta', { p_nombre: nombre, p_doc: '1047382910' });
     c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: cerveza.id, p_cantidad: 2 });
     c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
-    return rpc('bpos_cerrar_cuenta', { p_cuenta: c.id, p_cliente_email: 'Juan@Correo.com ' });
+    return rpc('bpos_cerrar_cuenta', { p_cuenta: c.id, p_cliente_email: 'Juan@Correo.com ', p_fe: fe ?? null });
   };
   let apagada = await vender('Con la FE apagada');
   assert.equal(apagada.fe_estado, 'no_aplica');
@@ -457,7 +459,7 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   const cfg = { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 5636 }, impuestos: { 'INC 8': 7081 } };
   await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: cfg });
   await comoUsuario(CAJERO.id);
-  const c = await vender('Juan Pérez');
+  const c = await vender('Juan Pérez', true);
   assert.equal(c.fe_estado, 'pendiente');
 
   // La función de Netlify (service_role) la toma y guarda el resultado
@@ -744,4 +746,281 @@ test('renombrar un usuario cambia con qué entra y su nombre, sin tocar la clave
   await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('tania', 'david')`), /Ya existe el usuario david/);
   await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('tania', 'caja 3')`), /Usuario inválido/);
   await assert.rejects(db.query(`select bpos_admin.renombrar_usuario('nadie', 'otro')`), /No existe el usuario/);
+});
+
+test('solo impoconsumo: no se pone IVA a un producto y lo importado con IVA entra como INC 8 %', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  assert.ok(cat.productos.every((p) => p.impuesto !== 'IVA'), 'los productos de ejemplo vienen con INC');
+  assert.equal(cat.config.impuestos.solo_inc, true);
+  await rechaza(rpc('bpos_guardar_producto', { p: { nombre: 'Raqueta', precio: 300000, impuesto: 'IVA', impuesto_pct: 19 } }), /solo cobra impoconsumo: usa INC 8 % o sin/);
+  await rpc('bpos_importar_productos', { p_filas: [{ codigo: 'SG-9', nombre: 'Pala Pro', precio: '450000', impuesto: 'IVA', impuesto_pct: '19' }] });
+  const pala = (await rpc('bpos_catalogo')).productos.find((p) => p.codigo === 'SG-9');
+  assert.deepEqual([pala.impuesto, Number(pala.impuesto_pct)], ['INC', 8]);
+
+  // Con la opción apagada sí se puede usar IVA
+  await rpc('bpos_guardar_config', { p_clave: 'impuestos', p_valor: { solo_inc: false } });
+  const r = await rpc('bpos_guardar_producto', { p: { nombre: 'Raqueta', precio: 300000, impuesto: 'IVA', impuesto_pct: 19 } });
+  assert.equal(r.impuesto, 'IVA');
+
+  // Migración de una base que ya tenía productos con IVA: pasa a INC una sola vez
+  await db.query(`update public.bpos_config set valor = '{"solo_inc":true}' where clave = 'impuestos'`);
+  await db.exec(schemaSql);
+  const despues = (await rpc('bpos_catalogo')).productos.find((p) => p.nombre === 'Raqueta');
+  assert.deepEqual([despues.impuesto, Number(despues.impuesto_pct)], ['INC', 8]);
+  assert.equal((await rpc('bpos_catalogo')).config.impuestos.migrado_inc, true);
+});
+
+// ---------- v6: pagos mixtos, turnos de cajero y gastos ----------
+test('pago mixto: varios medios en un paso, todo o nada', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rpc('bpos_abrir_turno', { p_base: 50000 });
+  let c = await cuentaCon(rpc, 'Mesa 2', [['BAR-001', 10]]); // 80.000
+  await rechaza(rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: [{ metodo: 'efectivo', monto: 50000 }, { metodo: 'nequi', monto: 40000 }] }), /suman \$90\.000 y el saldo es \$80\.000/);
+  await rechaza(rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: [{ metodo: 'efectivo', monto: 10000 }, { metodo: 'efectivo', monto: 10000 }] }), /un solo pago/);
+  await rechaza(rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: [{ metodo: 'nequi', monto: 50000 }, { metodo: 'bitcoin', monto: 30000 }] }), /Medio de pago no válido/);
+  assert.equal((await rpc('bpos_estado')).cuentas[0].pagado, 0, 'si uno falla no queda ninguno');
+  c = await rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: [
+    { metodo: 'efectivo', monto: 30000, recibido: 50000 }, { metodo: 'nequi', monto: 35000, referencia: '4455' }, { metodo: 'tarjeta', monto: 15000 }] });
+  assert.equal(c.saldo, 0);
+  assert.deepEqual(c.pagos.map((p) => [p.metodo, p.monto, p.cambio]), [['efectivo', 30000, 20000], ['nequi', 35000, 0], ['tarjeta', 15000, 0]]);
+  const r = await rpc('bpos_turno_resumen');
+  assert.equal(r.efectivo_esperado, 80000);
+});
+
+test('turnos de cajero: cada uno abre y cierra su turno con lo que cobró y el efectivo que entrega', async () => {
+  const { db, rpc, comoUsuario } = await nuevaBase();
+  // Un segundo cajero
+  const SHAIRA = '33333333-3333-3333-3333-333333333333';
+  await db.query(`insert into auth.users (id, email) values ($1, 'shaira@pos.bahiapadel.local')`, [SHAIRA]);
+  await db.query(`insert into public.bpos_usuarios (user_id, usuario, nombre, rol) values ($1, 'shaira', 'Shaira', 'cajero')`, [SHAIRA]);
+
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_abrir_mi_turno', {}), /Abre la caja primero/);
+  await rpc('bpos_abrir_turno', { p_base: 100000 });
+  let e = await rpc('bpos_estado');
+  assert.ok(e.mi_turno, 'quien abre la caja empieza su turno');
+  await rechaza(rpc('bpos_abrir_mi_turno', {}), /Ya tienes un turno abierto/);
+  let c = await cuentaCon(rpc, 'Mesa 1', [['BAR-001', 5]]); // 40.000
+  await rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: [{ metodo: 'efectivo', monto: 25000 }, { metodo: 'nequi', monto: 15000 }] });
+  await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  await rpc('bpos_mov_caja', { p_tipo: 'salida', p_monto: 5000, p_motivo: 'Hielo' });
+
+  // Llega Shaira y recibe la caja contando
+  await comoUsuario(SHAIRA);
+  const t2 = await rpc('bpos_abrir_mi_turno', { p_contado: 120000 });
+  assert.equal(t2.efectivo_inicial, 120000);
+  assert.equal(t2.contado_inicial, 120000);
+  e = await rpc('bpos_estado');
+  assert.deepEqual(e.turnos_abiertos.map((t) => t.cajero), ['Caja bar', 'Shaira']);
+
+  // Tania entrega con conteo (le faltan 2.000)
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_cerrar_mi_turno', {}), /efectivo/);
+  const t1 = await rpc('bpos_cerrar_mi_turno', { p_contado: 118000, p_conteo: { 50000: 2, 10000: 1, 2000: 4 }, p_notas: 'Todo en orden' });
+  assert.deepEqual([t1.total_cobrado, t1.efectivo_cobrado, t1.pagos.nequi, t1.cuentas_cerradas, t1.salidas], [40000, 25000, 15000, 1, 5000]);
+  assert.deepEqual([t1.efectivo_inicial, t1.efectivo_esperado, t1.efectivo_contado, t1.diferencia], [100000, 120000, 118000, -2000]);
+  assert.ok(t1.cerrado_en);
+  await rechaza(rpc('bpos_cerrar_mi_turno', { p_contado: 1 }), /No tienes un turno abierto/);
+
+  // Shaira cobra: es suyo; cobrar abre el turno si no lo tenía (Tania vuelve)
+  await comoUsuario(SHAIRA);
+  c = await cuentaCon(rpc, 'Mesa 5', [['CAF-002', 1]]);
+  await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
+  await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  await comoUsuario(CAJERO.id);
+  c = await cuentaCon(rpc, 'Mesa 6', [['CAF-002', 1]]);
+  await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'tarjeta', p_monto: c.saldo });
+  assert.ok((await rpc('bpos_estado')).mi_turno, 'cobrar sin turno lo abre');
+
+  // El administrador cierra la caja: todos los turnos abiertos se cierran con ella
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_cerrar_turno_cajero', { p_turno: t2.id }).then(() => rpc('bpos_cerrar_turno_cajero', { p_turno: t2.id })), /ya está cerrado/);
+  const cierre = await rpc('bpos_cerrar_turno', { p_contado: 130000 });
+  assert.equal(cierre.turnos.length, 3);
+  assert.ok(cierre.turnos.every((t) => t.cerrado_en));
+  assert.equal(cierre.turnos.find((t) => t.cajero === 'Shaira').efectivo_cobrado, 8000);
+  assert.equal((await rpc('bpos_estado')).turnos_abiertos.length, 0);
+  // Un cajero no cierra turnos ajenos
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_cerrar_turno_cajero', { p_turno: t2.id }), /administrador/);
+});
+
+test('gastos: nómina, arriendo y demás; si salen de la caja cuadran en el arqueo', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'nomina', descripcion: 'x', valor: 1 } }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'luz', descripcion: 'x', valor: 1 } }), /categoría/);
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'nomina', descripcion: '  ', valor: 1 } }), /qué se pagó/);
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'nomina', descripcion: 'Quincena', valor: 0 } }), /valor/);
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 20000, medio: 'caja' } }), /caja debe estar abierta/);
+
+  const nomina = await rpc('bpos_guardar_gasto', { p: { fecha: hoy, categoria: 'nomina', descripcion: 'Quincena Tania', beneficiario: 'Tania', valor: 900000, medio: 'transferencia', referencia: 'Bancolombia 123' } });
+  assert.equal(nomina.categoria_nombre, 'Nómina');
+  await rpc('bpos_guardar_gasto', { p: { categoria: 'arriendo', descripcion: 'Arriendo diciembre', valor: 4500000 } });
+
+  await rpc('bpos_abrir_turno', { p_base: 100000 });
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 200000, medio: 'caja' } }), /no alcanza/);
+  const hielo = await rpc('bpos_guardar_gasto', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 20000, medio: 'caja' } });
+  assert.equal(hielo.caja_abierta, true);
+  let r = await rpc('bpos_turno_resumen');
+  assert.equal(r.efectivo_esperado, 80000);
+  assert.equal(r.movimientos.at(-1).motivo, 'Gasto · Proveedores y compras: Hielo');
+  await rechaza(rpc('bpos_guardar_gasto', { p: { ...hielo, valor: 25000 } }), /anúlalo y regístralo de nuevo/);
+  const ed = await rpc('bpos_guardar_gasto', { p: { ...hielo, descripcion: 'Hielo y limones' } });
+  assert.equal(ed.descripcion, 'Hielo y limones');
+
+  // Editar uno que no salió de caja
+  const n2 = await rpc('bpos_guardar_gasto', { p: { ...nomina, valor: 950000 } });
+  assert.equal(n2.valor, 950000);
+
+  // Anular el de caja: el dinero vuelve a la caja
+  await rechaza(rpc('bpos_anular_gasto', { p_gasto: hielo.id, p_motivo: 'x' }), /por qué/);
+  const an = await rpc('bpos_anular_gasto', { p_gasto: hielo.id, p_motivo: 'Lo pagó el proveedor' });
+  assert.equal(an.anulado, true);
+  r = await rpc('bpos_turno_resumen');
+  assert.equal(r.efectivo_esperado, 100000);
+
+  // Resumen del periodo con ventas
+  let c = await cuentaCon(rpc, 'Mesa 1', [['BAR-001', 5]]);
+  await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'tarjeta', p_monto: c.saldo });
+  await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  const g = await rpc('bpos_gastos', { p_desde: hoy, p_hasta: hoy });
+  assert.equal(g.gastos.length, 3, 'nómina, arriendo (sin fecha va a hoy) y el hielo, que se ve anulado');
+  assert.equal(g.gastos.filter((x) => x.anulado).length, 1);
+  assert.equal(g.total, 950000 + 4500000);
+  assert.deepEqual(g.por_categoria, { nomina: 950000, arriendo: 4500000 });
+  assert.equal(g.ventas_netas, 40000);
+  await rechaza(rpc('bpos_gastos', { p_desde: '2025-01-01', p_hasta: '2026-12-31' }), /400 días/);
+});
+
+// ---------- v7: factura electrónica por cuenta, compras, nómina y resultado ----------
+test('factura electrónica: apagada en cada cuenta, salvo que el cliente la pida o pague con datáfono', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  const vender = async (nombre, pagos, fe) => {
+    let c = await cuentaCon(rpc, nombre, [['BAR-001', 2]]);
+    c = await rpc('bpos_pagar_mixto', { p_cuenta: c.id, p_pagos: pagos(c.saldo) });
+    return rpc('bpos_cerrar_cuenta', { p_cuenta: c.id, p_fe: fe });
+  };
+  // Con el módulo apagado nunca se factura, ni con datáfono
+  assert.equal((await vender('Apagada', (v) => [{ metodo: 'tarjeta', monto: v }])).fe_estado, 'no_aplica');
+  await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 1, tarjeta: 2 }, impuestos: { 'INC 8': 7081 } } });
+  await comoUsuario(CAJERO.id);
+  assert.equal((await vender('Efectivo', (v) => [{ metodo: 'efectivo', monto: v }])).fe_estado, 'no_aplica', 'por defecto, apagada');
+  assert.equal((await vender('Nequi pide FE', (v) => [{ metodo: 'nequi', monto: v }], true)).fe_estado, 'pendiente');
+  const dat = await vender('Datáfono', (v) => [{ metodo: 'tarjeta', monto: v }], false);
+  assert.equal(dat.fe_estado, 'pendiente', 'con datáfono siempre va factura electrónica');
+  assert.equal((await vender('Mixto', (v) => [{ metodo: 'efectivo', monto: v - 5000 }, { metodo: 'tarjeta', monto: 5000 }])).fe_estado, 'pendiente');
+
+  // Pedida desde la pre-cuenta
+  let c = await cuentaCon(rpc, 'Pide en la mesa', [['BAR-001', 1]]);
+  assert.equal(c.fe_solicitada, false);
+  c = await rpc('bpos_cuenta_fe', { p_cuenta: c.id, p_fe: true });
+  assert.equal(c.fe_solicitada, true);
+  c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'efectivo', p_monto: c.saldo });
+  assert.equal(c.fe_datafono, false);
+  assert.equal((await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id })).fe_estado, 'pendiente');
+  c = await cuentaCon(rpc, 'Pago con tarjeta', [['BAR-001', 1]]);
+  c = await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'tarjeta', p_monto: c.saldo });
+  assert.equal(c.fe_datafono, true);
+});
+
+test('compras: la factura del proveedor sube existencias y costo, se paga de contado, de caja o a crédito', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'x', items: [] } }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const cerveza = cat.productos.find((p) => p.codigo === 'BAR-001');
+  const tubo = cat.productos.find((p) => p.codigo === 'TIE-001');
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: ' ', items: [{ descripcion: 'x', cantidad: 1, costo_unit: 1 }] } }), /proveedor/);
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'Bavaria', items: [] } }), /productos o conceptos/);
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'Bavaria', items: [{ producto_id: cerveza.id, cantidad: 0, costo_unit: 1 }] } }), /renglón 1/);
+
+  // 2 canastas x 30 a $75.000 + hielo, descuento 10.000, IVA 19.000 → total 159.000
+  const f = await rpc('bpos_guardar_compra', { p: {
+    fecha: hoy, proveedor: 'Bavaria S.A.', proveedor_nit: '860005224-6', factura: 'FE-9921', medio: 'transferencia', referencia: 'Bancolombia',
+    descuento: 10000, impuestos: 19000,
+    items: [{ producto_id: cerveza.id, cantidad: 2, empaque: 30, costo_unit: 75000 }, { descripcion: 'Bolsa de hielo', cantidad: 5, costo_unit: 0 }] } });
+  assert.deepEqual([f.numero, f.subtotal, f.descuento, f.impuestos, f.total, f.pagada], [1, 150000, 10000, 19000, 159000, true]);
+  assert.equal(f.items[0].unidades, 60);
+  assert.equal(f.items[0].descripcion, 'Cerveza nacional');
+  let p = (await rpc('bpos_catalogo')).productos.find((x) => x.id === cerveza.id);
+  assert.equal(Number(p.stock), 60);
+  assert.equal(p.costo, Math.round(150000 * 159000 / 150000 / 60), 'costo por cerveza con impuestos y descuento');
+  const k = await rpc('bpos_kardex', { p_producto: cerveza.id });
+  assert.match(k[0].motivo, /Compra N° 1 · Bavaria/);
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'bavaria s.a.', factura: 'fe-9921', items: [{ descripcion: 'x', cantidad: 1, costo_unit: 1 }] } }), /ya está registrada \(compra N° 1\)/);
+
+  // De la caja: sale como salida de caja
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'ODEA', medio: 'caja', items: [{ producto_id: tubo.id, cantidad: 3, costo_unit: 25000 }] } }), /caja debe estar abierta/);
+  await rpc('bpos_abrir_turno', { p_base: 100000 });
+  const deCaja = await rpc('bpos_guardar_compra', { p: { proveedor: 'ODEA', medio: 'caja', items: [{ producto_id: tubo.id, cantidad: 3, costo_unit: 25000 }] } });
+  assert.equal(deCaja.caja_abierta, true);
+  assert.equal((await rpc('bpos_turno_resumen')).efectivo_esperado, 25000);
+  await rechaza(rpc('bpos_guardar_compra', { p: { proveedor: 'ODEA', medio: 'caja', items: [{ descripcion: 'Pelotas', cantidad: 1, costo_unit: 30000 }] } }), /no alcanza/);
+
+  // A crédito: queda por pagar; luego se paga
+  const cred = await rpc('bpos_guardar_compra', { p: { proveedor: 'Postobón', medio: 'credito', vence: hoy, items: [{ descripcion: 'Gaseosas', cantidad: 48, costo_unit: 1500 }] } });
+  assert.equal(cred.pagada, false);
+  let lista = await rpc('bpos_compras', { p_desde: hoy, p_hasta: hoy });
+  assert.equal(lista.total, 159000 + 75000 + 72000);
+  assert.equal(lista.por_pagar_total, 72000);
+  assert.deepEqual(lista.proveedores.map((x) => x.nombre).sort(), ['Bavaria S.A.', 'ODEA', 'Postobón']);
+  const pagada = await rpc('bpos_pagar_compra', { p_compra: cred.id, p_medio: 'transferencia', p_referencia: 'Davivienda 77' });
+  assert.deepEqual([pagada.pagada, pagada.pago_medio, pagada.referencia], [true, 'transferencia', 'Davivienda 77']);
+  await rechaza(rpc('bpos_pagar_compra', { p_compra: cred.id, p_medio: 'caja' }), /ya está pagada/);
+
+  // Corregir datos de la factura (no los renglones)
+  const ed = await rpc('bpos_guardar_compra', { p: { ...f, factura: 'FE-9922', items: undefined } });
+  assert.equal(ed.factura, 'FE-9922');
+  assert.equal(ed.total, 159000);
+
+  // Anular: devuelve existencias y el dinero a la caja abierta
+  await rechaza(rpc('bpos_anular_compra', { p_compra: deCaja.id, p_motivo: 'x' }), /por qué/);
+  await rpc('bpos_anular_compra', { p_compra: deCaja.id, p_motivo: 'Llegaron defectuosos' });
+  p = (await rpc('bpos_catalogo')).productos.find((x) => x.id === tubo.id);
+  assert.equal(Number(p.stock), 0);
+  assert.equal((await rpc('bpos_turno_resumen')).efectivo_esperado, 100000);
+  lista = await rpc('bpos_compras', { p_desde: hoy, p_hasta: hoy });
+  assert.equal(lista.total, 159000 + 72000);
+  assert.equal(lista.compras.length, 3);
+});
+
+test('nómina con detalle y resultado del periodo: ventas sin impoconsumo menos compras y gastos', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const n = await rpc('bpos_guardar_gasto', { p: { fecha: hoy, categoria: 'nomina', descripcion: 'Quincena 1-15', valor: 650000, medio: 'transferencia',
+    detalle: { tipo: 'pago', empleado: 'Tania Gómez', cargo: 'Cajera', periodo: '1-15 dic', dias: 15, devengado: 712000, deducciones: 62000, otra: 'no' } } });
+  assert.deepEqual(n.detalle, { tipo: 'pago', empleado: 'Tania Gómez', cargo: 'Cajera', periodo: '1-15 dic', dias: 15, devengado: 712000, deducciones: 62000 });
+  assert.equal(n.beneficiario, 'Tania Gómez');
+  await rechaza(rpc('bpos_guardar_gasto', { p: { categoria: 'nomina', descripcion: 'x', valor: 1, detalle: { devengado: 'mucho' } } }), /nómina/);
+  const otro = await rpc('bpos_guardar_gasto', { p: { categoria: 'servicios', descripcion: 'Luz', valor: 300000, detalle: { empleado: 'x' } } });
+  assert.equal(otro.detalle, null, 'el detalle es solo para nómina');
+
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  const c = await cuentaCon(rpc, 'Mesa 1', [['BAR-001', 27]]); // 216.000 con INC
+  await rpc('bpos_pagar', { p_cuenta: c.id, p_metodo: 'tarjeta', p_monto: c.saldo });
+  await rpc('bpos_cerrar_cuenta', { p_cuenta: c.id });
+  await rpc('bpos_guardar_compra', { p: { proveedor: 'Bavaria', medio: 'credito', items: [{ descripcion: 'Cerveza', cantidad: 1, costo_unit: 100000 }] } });
+  const r = await rpc('bpos_resultado', { p_desde: hoy, p_hasta: hoy });
+  const inc = 216000 - Math.round(216000 / 1.08);
+  assert.deepEqual([r.ventas, r.impoconsumo, r.impuestos, r.ventas_sin_impuestos], [216000, inc, inc, 216000 - inc]);
+  assert.deepEqual([r.compras, r.gastos, r.gastos_por_categoria.nomina], [100000, 950000, 650000]);
+  assert.equal(r.resultado, 216000 - inc - 100000 - 950000);
+  assert.equal(r.por_pagar_total, 100000);
+  assert.deepEqual(r.por_mes, []);
+  const larga = await rpc('bpos_resultado', { p_desde: '2026-10-15', p_hasta: '2026-12-31' });
+  assert.deepEqual(larga.por_mes.map((m) => [m.desde, m.hasta]), [['2026-10-15', '2026-10-31'], ['2026-11-01', '2026-11-30'], ['2026-12-01', '2026-12-31']]);
+  const turnos = await rpc('bpos_turnos_cajero', { p_desde: hoy, p_hasta: hoy });
+  assert.equal(turnos.length, 1);
 });

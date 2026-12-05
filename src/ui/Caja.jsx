@@ -86,6 +86,7 @@ export default function Caja() {
               <span className="peq">{res.cancelaciones_resumen.precuenta.n} pre-cuenta{res.cancelaciones_resumen.precuenta.n === 1 ? '' : 's'} cancelada{res.cancelaciones_resumen.precuenta.n === 1 ? '' : 's'}</span></div>
           </div>
           <PorMetodo res={res} />
+          <TurnosCaja res={res} />
           <Cancelaciones lista={res.cancelaciones} />
           {res.movimientos.length > 0 && (
             <div>
@@ -286,26 +287,22 @@ function MovimientoModal({ onCerrar, onListo }) {
 /** Cierre en una pantalla: lo que debe haber, conteo por billetes, diferencia y base para la siguiente caja. */
 function Arqueo({ res, abiertas, onCerrar, onCerrada }) {
   const { llamar, avisar } = usePos();
-  const [modo, setModo] = useState('billetes');
-  const [conteo, setConteo] = useState({});
-  const [total, setTotal] = useState('');
+  const k = useConteo();
   const [notas, setNotas] = useState('');
   const [seguir, setSeguir] = useState(false);
   const [baseSig, setBaseSig] = useState(res.base);
   const [ocupado, setOcupado] = useState(false);
 
-  const sumaBilletes = DENOMINACIONES.reduce((a, d) => a + d * (Number(conteo[d]) || 0), 0);
-  const contado = modo === 'billetes' ? sumaBilletes : (total === '' ? null : Number(total));
+  const { contado } = k;
   const dif = contado == null ? null : contado - res.efectivo_esperado;
-  const listo = contado != null && (modo === 'total' || sumaBilletes > 0 || res.efectivo_esperado === 0);
+  const listo = k.listo(res.efectivo_esperado);
   const baseOk = !seguir || (Number(baseSig) >= 0 && Number(baseSig) <= (contado ?? 0));
 
   const cerrar = async () => {
     setOcupado(true);
     try {
-      const det = modo === 'billetes' ? Object.fromEntries(Object.entries(conteo).filter(([, q]) => Number(q) > 0).map(([d, q]) => [d, Number(q)])) : null;
       const r = await llamar('bpos_cerrar_turno', {
-        p_contado: contado, p_notas: notas || null, p_conteo: det,
+        p_contado: contado, p_notas: notas || null, p_conteo: k.detalle,
         p_base_siguiente: seguir ? Number(baseSig) || 0 : null,
       });
       avisar(seguir ? `Caja ${r.numero} cerrada · caja ${r.siguiente?.numero} abierta` : `Caja ${r.numero} cerrada`);
@@ -340,31 +337,10 @@ function Arqueo({ res, abiertas, onCerrar, onCerrada }) {
             ))}
           </tbody></table>
           {res.cancelaciones.length > 0 && <div className="peq suave">El detalle con motivos sale impreso en el cierre.</div>}
-          <div className={`resultado ${dif == null ? '' : dif < 0 ? 'falta' : dif > 0 ? 'sobra' : 'cuadra'}`}>
-            <span>{dif == null ? 'Cuenta el efectivo' : dif === 0 ? 'Cuadra exacto' : dif < 0 ? 'Falta' : 'Sobra'}</span>
-            <b className="num">{dif == null ? '—' : pesos(Math.abs(dif))}</b>
-          </div>
+          <Resultado dif={dif} />
         </div>
         <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
-          <div className="fila entre">
-            <h3>Efectivo contado</h3>
-            <Seg etiqueta="Forma de contar" valor={modo} onCambio={setModo} opciones={[{ valor: 'billetes', texto: 'Por billetes' }, { valor: 'total', texto: 'Total' }]} />
-          </div>
-          {modo === 'billetes' ? (
-            <div className="billetes">
-              {DENOMINACIONES.map((d) => (
-                <label key={d} className="billete">
-                  <span className="num">{pesos(d)}</span>
-                  <input inputMode="numeric" value={conteo[d] ?? ''} placeholder="0" aria-label={`Cantidad de ${pesos(d)}`}
-                    onChange={(e) => setConteo({ ...conteo, [d]: e.target.value.replace(/\D/g, '') })} onFocus={(e) => e.target.select()} />
-                  <span className="num suave">{conteo[d] ? pesos(d * Number(conteo[d])) : ''}</span>
-                </label>
-              ))}
-              <div className="fila entre" style={{ paddingTop: 6, borderTop: '2px solid var(--tinta)' }}><b>Total contado</b><b className="monto-grande">{pesos(sumaBilletes)}</b></div>
-            </div>
-          ) : (
-            <Dinero etiqueta="Total en efectivo" valor={total} onCambio={setTotal} grande />
-          )}
+          {k.vista('Efectivo contado')}
           <label className="check"><input type="checkbox" checked={seguir} onChange={(e) => setSeguir(e.target.checked)} /> Dejar base y abrir la siguiente caja de una vez</label>
           {seguir && (
             <div className="rejilla2">
@@ -374,6 +350,175 @@ function Arqueo({ res, abiertas, onCerrar, onCerrada }) {
           )}
           {!baseOk && <div className="peq alerta-txt">La base no puede ser mayor que el efectivo contado.</div>}
           <Campo etiqueta="Notas (opcional)"><input value={notas} onChange={(e) => setNotas(e.target.value)} maxLength={300} placeholder="Ej. faltante por billete roto" /></Campo>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+const Resultado = ({ dif }) => (
+  <div className={`resultado ${dif == null ? '' : dif < 0 ? 'falta' : dif > 0 ? 'sobra' : 'cuadra'}`}>
+    <span>{dif == null ? 'Cuenta el efectivo' : dif === 0 ? 'Cuadra exacto' : dif < 0 ? 'Falta' : 'Sobra'}</span>
+    <b className="num">{dif == null ? '—' : pesos(Math.abs(dif))}</b>
+  </div>
+);
+
+/** Conteo de efectivo por billetes o total (cierre de caja y entrega de turno). */
+function useConteo() {
+  const [modo, setModo] = useState('billetes');
+  const [conteo, setConteo] = useState({});
+  const [total, setTotal] = useState('');
+  const suma = DENOMINACIONES.reduce((a, d) => a + d * (Number(conteo[d]) || 0), 0);
+  const contado = modo === 'billetes' ? suma : (total === '' ? null : Number(total));
+  const detalle = modo === 'billetes'
+    ? Object.fromEntries(Object.entries(conteo).filter(([, q]) => Number(q) > 0).map(([d, q]) => [d, Number(q)])) : null;
+  const vista = (titulo) => (
+    <>
+      <div className="fila entre">
+        <h3>{titulo}</h3>
+        <Seg etiqueta="Forma de contar" valor={modo} onCambio={setModo} opciones={[{ valor: 'billetes', texto: 'Por billetes' }, { valor: 'total', texto: 'Total' }]} />
+      </div>
+      {modo === 'billetes' ? (
+        <div className="billetes">
+          {DENOMINACIONES.map((d) => (
+            <label key={d} className="billete">
+              <span className="num">{pesos(d)}</span>
+              <input inputMode="numeric" value={conteo[d] ?? ''} placeholder="0" aria-label={`Cantidad de ${pesos(d)}`}
+                onChange={(e) => setConteo({ ...conteo, [d]: e.target.value.replace(/\D/g, '') })} onFocus={(e) => e.target.select()} />
+              <span className="num suave">{conteo[d] ? pesos(d * Number(conteo[d])) : ''}</span>
+            </label>
+          ))}
+          <div className="fila entre" style={{ paddingTop: 6, borderTop: '2px solid var(--tinta)' }}><b>Total contado</b><b className="monto-grande">{pesos(suma)}</b></div>
+        </div>
+      ) : (
+        <Dinero etiqueta="Total en efectivo" valor={total} onCambio={setTotal} grande />
+      )}
+    </>
+  );
+  // Listo para guardar: un total escrito, o billetes contados (o nada que contar).
+  const listo = (esperado) => contado != null && (modo === 'total' || suma > 0 || esperado === 0);
+  return { modo, suma, contado, detalle, vista, listo };
+}
+
+/* ------------------------------------------------------------------ */
+/* Turnos de cajeros: cada uno abre y entrega su turno en la caja abierta */
+/* ------------------------------------------------------------------ */
+function TurnosCaja({ res }) {
+  const { estado, llamar, refrescar, avisar, imprimir, esAdmin } = usePos();
+  const [lista, setLista] = useState([]);
+  const [modal, setModal] = useState(null);
+  const mio = estado.mi_turno;
+  const cargar = useCallback(async () => setLista(await llamar('bpos_turnos_cajero', {}, { silencioso: true })), [llamar]);
+  useEffect(() => { cargar().catch(() => {}); }, [cargar, res, mio?.id, estado.turnos_abiertos?.length]);
+  const actual = lista.find((t) => t.id === mio?.id);
+  const listo = async (r, msg) => { avisar(msg); if (r) imprimir({ tipo: 'turno', datos: r }); await refrescar(); await cargar(); };
+
+  return (
+    <div>
+      <div className="fila entre" style={{ marginBottom: 8 }}>
+        <h3>Turnos de cajeros <span className="peq suave">· cada uno abre al llegar y entrega al irse; la caja sigue abierta</span></h3>
+        {mio
+          ? <button className="btn primario" onClick={() => setModal({ tipo: 'cerrar' })}>Cerrar mi turno y entregar</button>
+          : <button className="btn primario" onClick={() => setModal({ tipo: 'abrir' })}>Abrir mi turno</button>}
+      </div>
+      {mio && <div className="peq suave" style={{ marginBottom: 8 }}>Tu turno N° {mio.numero} va desde {hora(mio.abierto_en)}{actual ? ` · has cobrado ${pesos(actual.total_cobrado)} (${pesos(actual.efectivo_cobrado)} en efectivo)` : ''}.</div>}
+      {lista.length === 0 ? <div className="vacio peq">Nadie ha abierto turno en esta caja.</div> : (
+        <div className="tabla-wrap"><table className="apilar">
+          <thead><tr><th>N°</th><th>Cajero</th><th>Horario</th><th className="n">Cobrado</th><th className="n">En efectivo</th><th className="n">Entregó</th><th className="n">Diferencia</th><th /></tr></thead>
+          <tbody>{lista.map((t) => (
+            <tr key={t.id}>
+              <td data-l="N°">{t.numero}</td>
+              <td data-l="Cajero">{t.cajero}{!t.cerrado_en && <span className="etiqueta verde" style={{ marginLeft: 6 }}>En turno</span>}</td>
+              <td data-l="Horario">{hora(t.abierto_en)} – {t.cerrado_en ? hora(t.cerrado_en) : 'ahora'}</td>
+              <td className="n" data-l="Cobrado">{pesos(t.total_cobrado)}</td>
+              <td className="n" data-l="En efectivo">{pesos(t.efectivo_cobrado)}</td>
+              <td className="n" data-l="Entregó">{t.efectivo_contado != null ? pesos(t.efectivo_contado) : '—'}</td>
+              <td className={`n ${t.diferencia < 0 ? 'alerta-txt' : t.diferencia > 0 ? 'ok-txt' : ''}`} data-l="Diferencia">{t.diferencia != null ? pesos(t.diferencia) : '—'}</td>
+              <td data-l="">
+                <div className="fila fin">
+                  <button className="btn chico" onClick={() => imprimir({ tipo: 'turno', datos: t })}>Imprimir</button>
+                  {esAdmin && !t.cerrado_en && t.id !== mio?.id && <button className="btn chico" onClick={() => setModal({ tipo: 'ajeno', t })}>Cerrar</button>}
+                </div>
+              </td>
+            </tr>
+          ))}</tbody>
+        </table></div>
+      )}
+      {modal?.tipo === 'abrir' && <AbrirTurno res={res} onCerrar={() => setModal(null)} onListo={(r) => listo(null, `Turno ${r.numero} abierto`)} />}
+      {modal?.tipo === 'cerrar' && actual && <EntregarTurno t={actual} onCerrar={() => setModal(null)} onListo={(r) => listo(r, `Turno ${r.numero} cerrado`)} />}
+      {modal?.tipo === 'ajeno' && (
+        <PedirTexto titulo={`Cerrar el turno de ${modal.t.cajero}`} etiqueta="Nota (opcional)" boton="Cerrar turno" obligatorio={false}
+          mensaje="Se cierra sin conteo de efectivo. Úsalo si el cajero se fue sin entregar."
+          onCerrar={() => setModal(null)}
+          onAceptar={async (n) => { const r = await llamar('bpos_cerrar_turno_cajero', { p_turno: modal.t.id, p_notas: n || null }); await listo(r, `Turno de ${modal.t.cajero} cerrado`); }} />
+      )}
+    </div>
+  );
+}
+
+function AbrirTurno({ res, onCerrar, onListo }) {
+  const { llamar } = usePos();
+  const k = useConteo();
+  const [contar, setContar] = useState(false);
+  const [ocupado, setOcupado] = useState(false);
+  const dif = contar && k.listo(res.efectivo_esperado) ? k.contado - res.efectivo_esperado : null;
+  const abrir = async () => {
+    setOcupado(true);
+    try { onListo(await llamar('bpos_abrir_mi_turno', { p_contado: contar ? k.contado : null })); onCerrar(); } catch { setOcupado(false); }
+  };
+  return (
+    <Modal titulo="Abrir mi turno" ancho={contar} onCerrar={onCerrar} pie={<>
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn cobrar" disabled={ocupado || (contar && !k.listo(res.efectivo_esperado))} onClick={abrir}>{contar ? 'Recibir la caja y abrir turno' : 'Abrir turno'}</button>
+    </>}>
+      <p style={{ margin: 0 }}>Desde ahora lo que cobres queda en tu turno. En la caja debería haber <b>{pesos(res.efectivo_esperado)}</b> en efectivo.</p>
+      <label className="check"><input type="checkbox" checked={contar} onChange={(e) => setContar(e.target.checked)} /> Contar el efectivo que recibo</label>
+      {contar && <>{k.vista('Efectivo que recibo')}<Resultado dif={dif} /></>}
+    </Modal>
+  );
+}
+
+function EntregarTurno({ t, onCerrar, onListo }) {
+  const { llamar } = usePos();
+  const k = useConteo();
+  const [notas, setNotas] = useState('');
+  const [ocupado, setOcupado] = useState(false);
+  const dif = k.listo(t.efectivo_esperado) ? k.contado - t.efectivo_esperado : null;
+  const cerrar = async () => {
+    setOcupado(true);
+    try {
+      onListo(await llamar('bpos_cerrar_mi_turno', { p_contado: k.contado, p_conteo: k.detalle, p_notas: notas || null }));
+      onCerrar();
+    } catch { setOcupado(false); }
+  };
+  return (
+    <Modal titulo={`Cerrar mi turno N° ${t.numero}`} ancho onCerrar={onCerrar} pie={<>
+      <span className="suave peq" style={{ marginRight: 'auto' }}>Desde {fechaHora(t.abierto_en)}</span>
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn cobrar" disabled={ocupado || !k.listo(t.efectivo_esperado)} onClick={cerrar}>Entregar turno e imprimir</button>
+    </>}>
+      <div className="arqueo">
+        <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
+          <h3>Lo que cobraste</h3>
+          <table><tbody>
+            {Object.entries(t.pagos).sort((a, b) => b[1] - a[1]).map(([m, v]) => (
+              <tr key={m}><td>{metodoNombre[m]} <span className="peq suave">({t.pagos_n[m]})</span></td><td className="n">{pesos(v)}</td></tr>
+            ))}
+            {Object.keys(t.pagos).length === 0 && <tr><td className="suave">Sin cobros en tu turno</td><td /></tr>}
+            <tr><td><b>Total cobrado</b></td><td className="n"><b>{pesos(t.total_cobrado)}</b></td></tr>
+            <tr><td className="suave">Cuentas cerradas</td><td className="n">{t.cuentas_cerradas}</td></tr>
+            {(t.entradas > 0 || t.salidas > 0) && <tr><td className="suave">Entradas − salidas de efectivo</td><td className="n">{pesos(t.entradas - t.salidas)}</td></tr>}
+          </tbody></table>
+          <h3>Efectivo de la caja</h3>
+          <table><tbody>
+            {t.contado_inicial != null && <tr><td className="suave">Recibiste contado</td><td className="n">{pesos(t.contado_inicial)}</td></tr>}
+            <tr><td><b>Debe haber ahora</b></td><td className="n"><b>{pesos(t.efectivo_esperado)}</b></td></tr>
+          </tbody></table>
+          <Resultado dif={dif} />
+        </div>
+        <div style={{ display: 'grid', gap: 10, alignContent: 'start' }}>
+          {k.vista('Efectivo que entregas')}
+          <Campo etiqueta="Notas (opcional)"><input value={notas} onChange={(e) => setNotas(e.target.value)} maxLength={300} placeholder="Ej. dejé el sencillo en la bolsa" /></Campo>
         </div>
       </div>
     </Modal>

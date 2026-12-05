@@ -7,6 +7,7 @@ export default function Ajustes() {
   return (
     <div className="pagina">
       <h2>Ajustes</h2>
+      <Impuestos />
       <Facturacion />
       <div className="rejilla2" style={{ alignItems: 'start' }}>
         <Negocio inicial={config.negocio || {}} />
@@ -21,7 +22,7 @@ export default function Ajustes() {
   );
 }
 
-const METODOS_FE = [['efectivo', 'Efectivo'], ['tarjeta', 'Tarjeta'], ['nequi', 'Nequi'], ['transferencia', 'Transferencia'], ['daviplata', 'Daviplata'], ['otro', 'Otro']];
+const METODOS_FE = [['efectivo', 'Efectivo'], ['tarjeta', 'Datáfono (tarjeta)'], ['nequi', 'Nequi'], ['transferencia', 'Transferencia'], ['daviplata', 'Daviplata'], ['otro', 'Otro']];
 const AREAS_FE = [['canchas', 'Canchas y clases'], ['bar', 'Bar'], ['cafeteria', 'Cafetería'], ['tienda', 'Pro shop'], ['otros', 'Otros']];
 
 /** Selector de un ID de Siigo: lista si ya se conectó, número si no. */
@@ -49,7 +50,8 @@ function Facturacion() {
   const [conexion, setConexion] = useState(null);
   const [ocupado, setOcupado] = useState(false);
   useEffect(() => { backend.facturacion({ accion: 'estado' }).then(setConexion).catch((e) => setConexion({ error: e.message })); }, [backend]);
-  const claves = [...new Set(['IVA 19', 'INC 8', ...catalogo.productos.filter((p) => p.activo && Number(p.impuesto_pct) > 0).map((p) => `${p.impuesto} ${Number(p.impuesto_pct)}`)])];
+  const soloInc = config.impuestos?.solo_inc !== false;
+  const claves = [...new Set([...(soloInc ? [] : ['IVA 19']), 'INC 8', ...catalogo.productos.filter((p) => p.activo && Number(p.impuesto_pct) > 0 && (!soloInc || p.impuesto === 'INC')).map((p) => `${p.impuesto} ${Number(p.impuesto_pct)}`)])];
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const setDe = (grupo, k, v) => setF((x) => ({ ...x, [grupo]: { ...(x[grupo] || {}), [k]: v } }));
   const listo = Boolean(f.documento_id && f.vendedor_id && f.pagos?.efectivo);
@@ -69,7 +71,7 @@ function Facturacion() {
       <div className="fila entre">
         <div>
           <h3>Facturación electrónica (Siigo)</h3>
-          <div className="peq suave">Al cerrar cada cuenta se crea la factura en Siigo y se envía a la DIAN. Apágala para trabajar solo con comprobantes internos.</div>
+          <div className="peq suave">Con el módulo encendido, cada cuenta va <b>sin</b> factura electrónica por defecto: se emite cuando el cliente la pide (interruptor en la pre-cuenta o al cobrar) y siempre que se pague con datáfono. Se crea en Siigo y se envía a la DIAN. Apágalo para trabajar solo con comprobantes internos.</div>
         </div>
         <button className={`interruptor ${f.activa ? 'on' : ''}`} role="switch" aria-checked={Boolean(f.activa)} disabled={!f.activa && !listo}
           onClick={() => guardar({ activa: !f.activa }).catch(() => {})}>
@@ -333,6 +335,31 @@ function Categorias() {
         <button className="btn" disabled={!nueva.nombre.trim()} onClick={() => guardar({ ...nueva, orden: catalogo.categorias.length + 1 }).then(() => setNueva({ ...nueva, nombre: '' })).catch(() => {})}>Agregar</button>
       </div>
       <p className="peq suave" style={{ margin: 0 }}>El área agrupa las ventas en los reportes: bar, cafetería, canchas y pro shop.</p>
+    </section>
+  );
+}
+
+/** El negocio solo cobra impoconsumo (INC 8 %), incluido en los precios. */
+function Impuestos() {
+  const { config } = usePos();
+  const guardar = useGuardarConfig();
+  const soloInc = config.impuestos?.solo_inc !== false;
+  return (
+    <section className="tarjeta" style={{ display: 'grid', gap: 10 }}>
+      <div className="fila entre">
+        <div>
+          <h3>Impuestos</h3>
+          <div className="peq suave">
+            {soloInc
+              ? 'Solo impoconsumo (INC 8 %), incluido en los precios. No se cobra IVA: los productos se crean con INC 8 % o sin impuesto, y en el comprobante sale el INC desglosado.'
+              : 'Se permiten productos con IVA además del impoconsumo.'}
+          </div>
+        </div>
+        <button className={`interruptor ${soloInc ? 'on' : ''}`} role="switch" aria-checked={soloInc}
+          onClick={() => guardar('impuestos', { ...(config.impuestos || {}), solo_inc: !soloInc }).catch(() => {})}>
+          <i /><span>{soloInc ? 'Solo INC' : 'INC e IVA'}</span>
+        </button>
+      </div>
     </section>
   );
 }

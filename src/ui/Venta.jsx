@@ -207,6 +207,7 @@ function CuentaView({ cuenta, onCerrada }) {
             </div>
 
             <Totales c={cuenta} />
+            <FacturaElectronica cuenta={cuenta} />
             {cuenta.pagos.length > 0 && (
               <div className="caja-pagos">
                 {cuenta.pagos.map((p) => (
@@ -677,11 +678,15 @@ function billetes(m) {
 function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const { estado, llamar, ponerCuenta, avisar, imprimir, refrescarCatalogo, ir, config, backend } = usePos();
   const fe = Boolean(config.facturacion?.activa);
+  const [modo, setModo] = useState('uno');
   const [metodo, setMetodo] = useState('efectivo');
   const [monto, setMonto] = useState(cuenta.saldo);
   const [recibido, setRecibido] = useState('');
   const [ref, setRef] = useState('');
   const [partes, setPartes] = useState(1);
+  // Pago mixto: varias líneas (medio, valor, referencia); la última se llena sola con lo que falta.
+  const [filas, setFilas] = useState(() => filasMixto(cuenta.saldo));
+  const [recibidoMx, setRecibidoMx] = useState('');
   // Datos del cliente para la factura; con cédula, teléfono o correo queda en la base de clientes.
   const [cli, setCli] = useState(() => (cuenta.cliente
     ? clienteEditable(cuenta.cliente)
@@ -689,6 +694,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
         documento: cuenta.cliente_doc || '', email: cuenta.cliente_email || '' }));
   const [buscar, setBuscar] = useState('');
   const [factura, setFactura] = useState('');
+  const [pideFe, setPideFe] = useState(Boolean(cuenta.fe_solicitada));
   const [ticket, setTicket] = useState(true);
   const [ocupado, setOcupado] = useState(false);
   const [enviando, setEnviando] = useState(false);
@@ -696,6 +702,9 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const identificado = Boolean(cli.id || cli.documento.trim() || cli.telefono.trim() || cli.email.trim());
   const pctCfg = Number(config.propina_pct ?? 10);
   const base = cuenta.subtotal - cuenta.descuento;
+  // Factura electrónica: apagada por defecto; va siempre que haya un pago con datáfono, o si el cliente la pide.
+  const datafono = cuenta.pagos.some((p) => p.metodo === 'tarjeta');
+  const conFe = fe && (datafono || pideFe);
 
   if (!estado.turno) {
     return (
@@ -713,6 +722,22 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
   const cambio = metodo === 'efectivo' ? Math.max(0, recibidoN - montoN) : 0;
   const puedePagar = montoN > 0 && montoN <= cuenta.saldo && (metodo !== 'efectivo' || recibidoN >= montoN);
 
+  // Mixto
+  const sumaMx = filas.reduce((a, f) => a + (Number(f.monto) || 0), 0);
+  const faltaMx = cuenta.saldo - sumaMx;
+  const efectivoMx = filas.find((f) => f.metodo === 'efectivo');
+  const efectivoN = Number(efectivoMx?.monto) || 0;
+  const recibidoMxN = recibidoMx === '' ? efectivoN : Number(recibidoMx);
+  const cambioMx = efectivoMx ? Math.max(0, recibidoMxN - efectivoN) : 0;
+  const errorMx = filas.filter((f) => f.metodo === 'efectivo').length > 1 ? 'El efectivo va en una sola línea.'
+    : filas.some((f) => !(Number(f.monto) > 0)) ? 'Cada medio necesita un valor.'
+    : faltaMx < 0 ? `Los pagos pasan el saldo por ${pesos(-faltaMx)}.`
+    : efectivoMx && recibidoMxN < efectivoN ? 'Lo recibido en efectivo es menos que su valor.' : '';
+  const setFila = (k, cambios) => setFilas((fs) => rellenarUltima(fs.map((f, i) => (i === k ? { ...f, ...cambios, tocada: true } : f)), cuenta.saldo));
+  const quitarFila = (k) => setFilas((fs) => rellenarUltima(fs.filter((_, i) => i !== k), cuenta.saldo));
+  const agregarFila = () => setFilas((fs) => rellenarUltima([...fs.map((f) => ({ ...f, tocada: true })),
+    { metodo: METODOS.find((m) => !fs.some((f) => f.metodo === m) && m !== 'efectivo') || 'otro', monto: '', ref: '' }], cuenta.saldo));
+
   const pagar = async () => {
     setOcupado(true);
     try {
@@ -723,10 +748,23 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
       const resto = Math.max(1, partes - 1);
       setPartes(resto);
       setMonto(Math.ceil(c.saldo / resto));
+      setFilas(filasMixto(c.saldo));
     } catch { /* aviso */ } finally { setOcupado(false); }
   };
-  const quitarPago = async (p) => { try { const c = await llamar('bpos_quitar_pago', { p_pago: p.id }); ponerCuenta(c); setMonto(c.saldo); } catch { /* aviso */ } };
-  const propina = async (v) => { try { const c = await llamar('bpos_propina', { p_cuenta: cuenta.id, p_monto: v }); ponerCuenta(c); setMonto(c.saldo); } catch { /* aviso */ } };
+  const pagarMixto = async () => {
+    setOcupado(true);
+    try {
+      const c = await llamar('bpos_pagar_mixto', { p_cuenta: cuenta.id, p_pagos: filas.map((f) => ({
+        metodo: f.metodo, monto: Number(f.monto), referencia: f.ref.trim() || null,
+        ...(f.metodo === 'efectivo' ? { recibido: recibidoMxN } : {}),
+      })) });
+      ponerCuenta(c);
+      avisar(cambioMx > 0 ? `${filas.length} pagos registrados · cambio ${pesos(cambioMx)}` : `${filas.length} pagos registrados`);
+      setRecibidoMx(''); setFilas(filasMixto(c.saldo)); setMonto(c.saldo); setPartes(1);
+    } catch { /* aviso */ } finally { setOcupado(false); }
+  };
+  const quitarPago = async (p) => { try { const c = await llamar('bpos_quitar_pago', { p_pago: p.id }); ponerCuenta(c); setMonto(c.saldo); setFilas(filasMixto(c.saldo)); } catch { /* aviso */ } };
+  const propina = async (v) => { try { const c = await llamar('bpos_propina', { p_cuenta: cuenta.id, p_monto: v }); ponerCuenta(c); setMonto(c.saldo); setFilas(filasMixto(c.saldo)); } catch { /* aviso */ } };
   const cerrar = async () => {
     setOcupado(true);
     try {
@@ -739,7 +777,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
       let c = await llamar('bpos_cerrar_cuenta', {
         p_cuenta: cuenta.id, p_cliente_nombre: `${cli.nombre} ${cli.apellido}`.trim() || 'Consumidor final',
         p_cliente_doc: cli.documento.trim() || null, p_ref_factura: factura || null,
-        p_cliente_email: cli.email.trim() || null, p_cliente: clienteId,
+        p_cliente_email: cli.email.trim() || null, p_cliente: clienteId, p_fe: fe ? pideFe : null,
       });
       ponerCuenta(c);
       refrescarCatalogo().catch(() => {});
@@ -778,7 +816,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
             <div className="caja-pagos">
               {cuenta.pagos.map((p) => (
                 <div className="p" key={p.id}>
-                  <span>{metodoNombre[p.metodo]} <b className="num">{pesos(p.monto)}</b>{p.cambio > 0 && <span className="peq suave"> · cambio {pesos(p.cambio)}</span>}</span>
+                  <span>{metodoNombre[p.metodo]} <b className="num">{pesos(p.monto)}</b>{p.cambio > 0 && <span className="peq suave"> · cambio {pesos(p.cambio)}</span>}{p.referencia ? <span className="peq suave"> · {p.referencia}</span> : null}</span>
                   <button className="btn chico fantasma peligro" onClick={() => quitarPago(p)}>Quitar</button>
                 </div>
               ))}
@@ -789,56 +827,138 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
         {cuenta.saldo > 0 ? (
           <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
             <div className="fila entre"><span className="suave">Saldo</span><span className="monto-grande">{pesos(cuenta.saldo)}</span></div>
-            <div className="campo"><span>{partes > 1 ? `Dividir el saldo entre ${partes}` : 'Dividir el saldo entre'}</span>
-              <Seg etiqueta="Dividir entre" opciones={[1, 2, 3, 4, 5, 6].map((n) => ({ valor: n, texto: n === 1 ? 'Todo' : String(n) }))} valor={partes} onCambio={dividir} />
-            </div>
-            <div className="metodos" role="group" aria-label="Medio de pago">
-              {METODOS.map((m) => <button key={m} type="button" aria-pressed={metodo === m} onClick={() => setMetodo(m)}>{metodoNombre[m]}</button>)}
-            </div>
-            <Dinero etiqueta={partes > 1 ? `Valor de esta parte (quedan ${partes})` : 'Valor de este pago'} valor={monto} onCambio={setMonto} grande />
-            {metodo === 'efectivo' ? (
+            <Seg etiqueta="Forma de pago" valor={modo} onCambio={(m) => { setModo(m); if (m === 'mixto') setFilas(filasMixto(cuenta.saldo)); }}
+              opciones={[{ valor: 'uno', texto: 'Un medio' }, { valor: 'mixto', texto: 'Pago mixto (varios medios)' }]} />
+            {modo === 'uno' ? (
               <>
-                <Dinero etiqueta="Recibido" valor={recibido} onCambio={setRecibido} placeholder={new Intl.NumberFormat('es-CO').format(montoN)} />
-                <div className="seg">
-                  {billetes(montoN).map((b) => <button type="button" key={b} onClick={() => setRecibido(b)}>{pesos(b)}</button>)}
-                  <button type="button" onClick={() => setRecibido('')}>Exacto</button>
+                <div className="campo"><span>{partes > 1 ? `Dividir el saldo entre ${partes}` : 'Dividir el saldo entre'}</span>
+                  <Seg etiqueta="Dividir entre" opciones={[1, 2, 3, 4, 5, 6].map((n) => ({ valor: n, texto: n === 1 ? 'Todo' : String(n) }))} valor={partes} onCambio={dividir} />
                 </div>
-                {cambio > 0 && <div className="fila entre"><b>Cambio</b><span className="monto-grande ok-txt">{pesos(cambio)}</span></div>}
+                <div className="metodos" role="group" aria-label="Medio de pago">
+                  {METODOS.map((m) => <button key={m} type="button" aria-pressed={metodo === m} onClick={() => setMetodo(m)}>{metodoNombre[m]}</button>)}
+                </div>
+                <Dinero etiqueta={partes > 1 ? `Valor de esta parte (quedan ${partes})` : 'Valor de este pago'} valor={monto} onCambio={setMonto} grande />
+                {metodo === 'efectivo' ? (
+                  <>
+                    <Dinero etiqueta="Recibido" valor={recibido} onCambio={setRecibido} placeholder={new Intl.NumberFormat('es-CO').format(montoN)} />
+                    <div className="seg">
+                      {billetes(montoN).map((b) => <button type="button" key={b} onClick={() => setRecibido(b)}>{pesos(b)}</button>)}
+                      <button type="button" onClick={() => setRecibido('')}>Exacto</button>
+                    </div>
+                    {cambio > 0 && <div className="fila entre"><b>Cambio</b><span className="monto-grande ok-txt">{pesos(cambio)}</span></div>}
+                  </>
+                ) : (
+                  <Campo etiqueta="Referencia o comprobante (opcional)"><input value={ref} onChange={(e) => setRef(e.target.value)} maxLength={60} placeholder="Últimos dígitos, aprobación…" /></Campo>
+                )}
+                {fe && metodo === 'tarjeta' && <div className="peq suave">Pago con datáfono: la cuenta sale con factura electrónica.</div>}
+                <button className="btn cobrar" disabled={!puedePagar || ocupado} onClick={pagar}>Registrar pago {pesos(montoN)}</button>
               </>
             ) : (
-              <Campo etiqueta="Referencia o comprobante (opcional)"><input value={ref} onChange={(e) => setRef(e.target.value)} maxLength={60} placeholder="Últimos dígitos, aprobación…" /></Campo>
+              <>
+                <div className="mixto">
+                  {filas.map((f, k) => (
+                    <div className="mixto-fila" key={k}>
+                      <select aria-label={`Medio de pago ${k + 1}`} value={f.metodo} onChange={(e) => setFila(k, { metodo: e.target.value })}>
+                        {METODOS.map((m) => <option key={m} value={m}>{metodoNombre[m]}</option>)}
+                      </select>
+                      <Dinero valor={f.monto} onCambio={(v) => setFila(k, { monto: v })} placeholder={faltaMx > 0 ? new Intl.NumberFormat('es-CO').format(faltaMx) : '0'} />
+                      {f.metodo !== 'efectivo'
+                        ? <input aria-label={`Referencia ${k + 1}`} value={f.ref} onChange={(e) => setFila(k, { ref: e.target.value })} maxLength={60} placeholder="Referencia (opcional)" />
+                        : <span className="peq suave">Efectivo</span>}
+                      <button type="button" className="btn chico fantasma peligro" disabled={filas.length <= 2} onClick={() => quitarFila(k)} aria-label={`Quitar medio ${k + 1}`}>×</button>
+                    </div>
+                  ))}
+                  <div className="fila entre">
+                    <button type="button" className="btn chico" disabled={filas.length >= 6} onClick={agregarFila}>+ Otro medio</button>
+                    <span className={`peq ${faltaMx < 0 ? 'alerta-txt' : 'suave'}`}>
+                      {faltaMx === 0 ? 'Cubre todo el saldo' : faltaMx > 0 ? `Quedan ${pesos(faltaMx)} por cobrar` : `Sobran ${pesos(-faltaMx)}`}
+                    </span>
+                  </div>
+                </div>
+                {efectivoMx && efectivoN > 0 && (
+                  <>
+                    <Dinero etiqueta={`Recibido en efectivo (de ${pesos(efectivoN)})`} valor={recibidoMx} onCambio={setRecibidoMx} placeholder={new Intl.NumberFormat('es-CO').format(efectivoN)} />
+                    <div className="seg">
+                      {billetes(efectivoN).map((b) => <button type="button" key={b} onClick={() => setRecibidoMx(b)}>{pesos(b)}</button>)}
+                      <button type="button" onClick={() => setRecibidoMx('')}>Exacto</button>
+                    </div>
+                    {cambioMx > 0 && <div className="fila entre"><b>Cambio</b><span className="monto-grande ok-txt">{pesos(cambioMx)}</span></div>}
+                  </>
+                )}
+                {fe && filas.some((f) => f.metodo === 'tarjeta') && <div className="peq suave">Hay pago con datáfono: la cuenta sale con factura electrónica.</div>}
+                {errorMx && sumaMx > 0 && <div className="peq alerta-txt">{errorMx}</div>}
+                <button className="btn cobrar" disabled={Boolean(errorMx) || ocupado} onClick={pagarMixto}>Registrar {filas.length} pagos · {pesos(sumaMx)}</button>
+              </>
             )}
-            <button className="btn cobrar" disabled={!puedePagar || ocupado} onClick={pagar}>Registrar pago {pesos(montoN)}</button>
           </div>
         ) : (
           <div style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
             <div className="tarjeta" style={{ background: '#eef6d6', boxShadow: 'none', borderColor: '#d4e59a' }}>
-              <b>Cuenta pagada.</b> {fe
+              <b>Cuenta pagada.</b> {conFe
                 ? 'Al cerrarla se crea la factura electrónica en Siigo y se envía a la DIAN.'
                 : 'Ciérrala para descontar inventario y sacar el comprobante.'}
             </div>
-            <h3>Factura a nombre de</h3>
+            {fe && (
+              <div className={`fe-switch ${conFe ? 'on' : ''}`}>
+                <label className="check">
+                  <input type="checkbox" checked={conFe} disabled={datafono} onChange={(e) => setPideFe(e.target.checked)} />
+                  <span><b>Factura electrónica</b><br />
+                    <span className="peq suave">{datafono ? 'Se pagó con datáfono: siempre va con factura electrónica.' : 'Apagada por defecto. Préndela si el cliente la pide.'}</span>
+                  </span>
+                </label>
+              </div>
+            )}
+            <h3>{conFe ? 'Factura a nombre de' : 'Comprobante a nombre de'}</h3>
             {cli.id
               ? <FichaCliente k={cli} onQuitar={() => setCli(clienteEditable(null))} />
               : <BuscarCliente valor={buscar} onCambio={setBuscar} placeholder="Buscar en la base de clientes (nombre, teléfono, cédula)"
                   onElegir={(k) => { setCli(clienteEditable(k)); setBuscar(''); }} />}
-            <CamposCliente d={cli} set={setCli} docPlaceholder={fe ? 'Vacío = consumidor final' : 'Opcional'} />
+            <CamposCliente d={cli} set={setCli} docPlaceholder={conFe ? 'Vacío = consumidor final' : 'Opcional'} />
             <div className="peq suave">
               {identificado ? 'Queda guardado en la base de clientes.' : 'Con cédula, teléfono o correo queda guardado en la base de clientes. Sin datos: consumidor final.'}
-              {fe && cli.email.trim() ? ' Siigo le envía la factura a ese correo.' : ''}
+              {conFe && cli.email.trim() ? ' Siigo le envía la factura a ese correo.' : ''}
             </div>
-            {!fe && (
+            {!conFe && (
               <Campo etiqueta="N° de factura o POS en Siigo (opcional)"><input value={factura} onChange={(e) => setFactura(e.target.value)} maxLength={40} placeholder="Para cuadrar con Siigo" /></Campo>
             )}
             {!emailOk && <div className="peq alerta-txt">Revisa el correo.</div>}
             <label className="check"><input type="checkbox" checked={ticket} onChange={(e) => setTicket(e.target.checked)} /> Imprimir comprobante</label>
             <button className="btn cobrar" disabled={ocupado || !emailOk} onClick={cerrar}>
-              {enviando ? 'Enviando factura a Siigo…' : fe ? 'Facturar electrónicamente y cerrar' : 'Facturar y cerrar cuenta'}
+              {enviando ? 'Enviando factura a Siigo…' : conFe ? 'Facturar electrónicamente y cerrar' : 'Cerrar cuenta y sacar comprobante'}
             </button>
           </div>
         )}
       </div>
     </Modal>
+  );
+}
+
+/** Dos líneas para empezar un pago mixto: efectivo y datáfono. */
+function filasMixto(saldo) {
+  return rellenarUltima([{ metodo: 'efectivo', monto: '', ref: '', tocada: false }, { metodo: 'tarjeta', monto: '', ref: '', tocada: false }], saldo);
+}
+/** La última línea, si no la han tocado, se llena con lo que falta. */
+function rellenarUltima(fs, saldo) {
+  if (!fs.length) return fs;
+  const u = fs[fs.length - 1];
+  if (u.tocada) return fs;
+  const otros = fs.slice(0, -1).reduce((a, f) => a + (Number(f.monto) || 0), 0);
+  const falta = saldo - otros;
+  return [...fs.slice(0, -1), { ...u, monto: otros > 0 && falta > 0 ? falta : '' }];
+}
+
+/** En la pre-cuenta: el cliente pide factura electrónica (apagada por defecto; con datáfono va siempre). */
+function FacturaElectronica({ cuenta }) {
+  const { llamar, ponerCuenta, config } = usePos();
+  if (!config.facturacion?.activa) return null;
+  const datafono = cuenta.pagos.some((p) => p.metodo === 'tarjeta');
+  const on = datafono || cuenta.fe_solicitada;
+  const cambiar = async (v) => { try { ponerCuenta(await llamar('bpos_cuenta_fe', { p_cuenta: cuenta.id, p_fe: v })); } catch { /* aviso */ } };
+  return (
+    <label className={`check fe-switch ${on ? 'on' : ''}`} title="Apagada por defecto. Con pago por datáfono va siempre.">
+      <input type="checkbox" checked={on} disabled={datafono} onChange={(e) => cambiar(e.target.checked)} />
+      <span>Factura electrónica {datafono ? '· pago con datáfono' : on ? '· la pidió el cliente' : '· apagada'}</span>
+    </label>
   );
 }
 

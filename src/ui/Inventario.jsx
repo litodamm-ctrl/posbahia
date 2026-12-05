@@ -102,15 +102,18 @@ export default function Inventario() {
 }
 
 function ProductoForm({ p, onCerrar }) {
-  const { catalogo, llamar, refrescarCatalogo, avisar } = usePos();
+  const { catalogo, llamar, refrescarCatalogo, avisar, config } = usePos();
+  // Solo impoconsumo: no se ofrecen tarifas de IVA.
+  const soloInc = config.impuestos?.solo_inc !== false;
   const [f, setF] = useState(() => ({
     codigo: p?.codigo || '', codigo_siigo: p?.codigo_siigo || '', nombre: p?.nombre || '', categoria_id: p?.categoria_id || catalogo.categorias[0]?.id || '',
-    precio: p?.precio ?? '', costo: p?.costo ?? '', imp: p ? `${p.impuesto}|${Number(p.impuesto_pct)}` : 'INC|8',
+    precio: p?.precio ?? '', costo: p?.costo ?? '', imp: p && !(soloInc && p.impuesto === 'IVA') ? `${p.impuesto}|${Number(p.impuesto_pct)}` : 'INC|8',
     controla_stock: p?.controla_stock ?? false, stock_inicial: '', stock_minimo: p?.stock_minimo ?? 0,
     precio_libre: p?.precio_libre ?? false, es_cancha: p?.es_cancha ?? false, activo: p?.activo ?? true, orden: p?.orden ?? 0,
   }));
   const set = (k) => (v) => setF((x) => ({ ...x, [k]: v?.target ? (v.target.type === 'checkbox' ? v.target.checked : v.target.value) : v }));
-  const impOpc = IMPUESTOS.some((o) => o.valor === f.imp) ? IMPUESTOS : [...IMPUESTOS, { valor: f.imp, texto: f.imp.replace('|', ' ') + ' %' }];
+  const base = soloInc ? IMPUESTOS.filter((o) => !o.valor.startsWith('IVA')) : IMPUESTOS;
+  const impOpc = base.some((o) => o.valor === f.imp) ? base : [...base, { valor: f.imp, texto: f.imp.replace('|', ' ') + ' %' }];
   const guardar = async () => {
     const [impuesto, pct] = f.imp.split('|');
     await llamar('bpos_guardar_producto', { p: {
@@ -137,7 +140,7 @@ function ProductoForm({ p, onCerrar }) {
         </Campo>
       </div>
       <div className="rejilla3">
-        <Dinero etiqueta="Precio de venta (con impuesto)" valor={f.precio} onCambio={set('precio')} />
+        <Dinero etiqueta={soloInc ? 'Precio de venta (con impoconsumo)' : 'Precio de venta (con impuesto)'} valor={f.precio} onCambio={set('precio')} />
         <Dinero etiqueta="Costo (opcional)" valor={f.costo} onCambio={set('costo')} />
         <Campo etiqueta="Impuesto">
           <select value={f.imp} onChange={set('imp')}>{impOpc.map((o) => <option key={o.valor} value={o.valor}>{o.texto}</option>)}</select>
@@ -213,7 +216,8 @@ function Kardex({ p, onCerrar }) {
 }
 
 function Importar({ onCerrar }) {
-  const { llamar, refrescarCatalogo, avisar } = usePos();
+  const { llamar, refrescarCatalogo, avisar, config } = usePos();
+  const soloInc = config.impuestos?.solo_inc !== false;
   const [filas, setFilas] = useState(null);
   const [deSiigo, setDeSiigo] = useState(true);
   const [error, setError] = useState('');
@@ -234,12 +238,14 @@ function Importar({ onCerrar }) {
       imp = /INC|CONSUMO/.test(imp) ? 'INC' : /IVA/.test(imp) ? 'IVA' : /EXC|EXE|NING|NO /.test(imp) ? 'EXENTO' : '';
       const pct = pctTxt ? parseNumero(pctTxt) : NaN;
       if (!imp && !Number.isNaN(pct)) imp = pct === 8 ? 'INC' : pct === 0 ? 'EXENTO' : 'IVA';
+      // Solo impoconsumo: lo que venga con IVA entra como INC 8 %.
+      const comoInc = soloInc && imp === 'IVA';
       const precio = parseNumero(v('precio'));
       const stock = v('stock') === '' ? '' : parseNumero(v('stock'));
       return {
         codigo: v('codigo'), nombre: v('nombre'), categoria: v('categoria'), area: v('area').toLowerCase(),
         precio: Number.isNaN(precio) ? '' : String(Math.round(precio)),
-        impuesto: imp, impuesto_pct: Number.isNaN(pct) ? '' : String(pct),
+        impuesto: comoInc ? 'INC' : imp, impuesto_pct: comoInc ? '8' : Number.isNaN(pct) ? '' : String(pct),
         stock: stock === '' || Number.isNaN(stock) ? '' : String(stock),
       };
     }).filter((x) => x.nombre);

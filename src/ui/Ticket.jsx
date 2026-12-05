@@ -187,9 +187,62 @@ export function TicketCierre({ r, negocio, papel }) {
         ))}
         <R className="g" a="Cancelado sin pagar" b={pesos(r.cancelaciones.filter((x) => x.tipo !== 'comprobante').reduce((a, x) => a + Number(x.valor), 0))} />
       </>}
+      {(r.turnos || []).length > 0 && <>
+        <hr />
+        <div>Turnos de cajeros</div>
+        {r.turnos.map((t) => (
+          <div className="it" key={t.id}>
+            <R a={`${t.cajero} ${hora(t.abierto_en)}–${t.cerrado_en ? hora(t.cerrado_en) : 'abierto'}`} b={pesos(t.total_cobrado)} />
+            <div className="nota">Efectivo cobrado {pesos(t.efectivo_cobrado)}{t.efectivo_contado != null ? ` · entregó ${pesos(t.efectivo_contado)} (${t.diferencia === 0 ? 'cuadra' : t.diferencia < 0 ? `falta ${pesos(-t.diferencia)}` : `sobra ${pesos(t.diferencia)}`})` : ''}</div>
+          </div>
+        ))}
+      </>}
       {r.notas && <><hr /><div>Notas: {r.notas}</div></>}
       <hr />
       <div className="c">Firma: ______________________</div>
+    </div>
+  );
+}
+
+/** Entrega de turno de un cajero: lo que cobró, el efectivo que debe haber y lo que contó. */
+export function TicketTurno({ t, negocio, papel }) {
+  return (
+    <div className={`tk ${papel === '58' ? 'p58' : ''}`}>
+      <Cabecera negocio={negocio} />
+      <hr />
+      <div className="c t">{t.cerrado_en ? 'ENTREGA DE TURNO' : 'TURNO EN CURSO'} N° {t.numero}</div>
+      <R a="Cajero" b={t.cajero} />
+      <R a="Caja" b={`N° ${t.caja}`} />
+      <R a="Desde" b={fechaLarga(t.abierto_en)} />
+      {t.cerrado_en && <R a="Hasta" b={fechaLarga(t.cerrado_en)} />}
+      {t.cerrado_por && t.cerrado_por !== t.cajero && <R a="Cerró" b={t.cerrado_por} />}
+      <hr />
+      <div>Cobrado en el turno</div>
+      {Object.entries(t.pagos || {}).map(([m, v]) => <R key={m} a={`  ${metodoNombre[m]} (${t.pagos_n?.[m] ?? ''})`} b={pesos(v)} />)}
+      {Object.keys(t.pagos || {}).length === 0 && <R a="  Sin cobros" b="" />}
+      <R className="g" a="Total cobrado" b={pesos(t.total_cobrado)} />
+      <R a="Cuentas cerradas" b={t.cuentas_cerradas} />
+      {t.propinas > 0 && <R a="Propinas" b={pesos(t.propinas)} />}
+      {(t.entradas > 0 || t.salidas > 0) && <><R a="Entradas de efectivo" b={pesos(t.entradas)} /><R a="Salidas de efectivo" b={`-${pesos(t.salidas)}`} /></>}
+      {t.precuentas_canceladas > 0 && <R a={`Pre-cuentas canceladas (${t.precuentas_canceladas})`} b={pesos(t.cancelado)} />}
+      <hr />
+      <div>Efectivo de la caja</div>
+      {t.contado_inicial != null && <R a="  Recibió contado" b={pesos(t.contado_inicial)} />}
+      <R className="g" a="Debe haber" b={pesos(t.efectivo_esperado)} />
+      {t.efectivo_contado != null && <>
+        <R a="Entregó" b={pesos(t.efectivo_contado)} />
+        <R className="g" a={t.diferencia === 0 ? 'Cuadra' : t.diferencia < 0 ? 'Falta' : 'Sobra'} b={pesos(Math.abs(t.diferencia))} />
+      </>}
+      {t.conteo && Object.keys(t.conteo).length > 0 && <>
+        <hr />
+        <div>Conteo</div>
+        {Object.entries(t.conteo).filter(([, q]) => Number(q) > 0).sort((a, b) => Number(b[0]) - Number(a[0]))
+          .map(([d, q]) => <R key={d} a={`  ${q} x ${pesos(d)}`} b={pesos(Number(d) * Number(q))} />)}
+      </>}
+      {t.notas && <><hr /><div>Notas: {t.notas}</div></>}
+      <hr />
+      <div>Entrega: ________________________</div>
+      <div>Recibe: _________________________</div>
     </div>
   );
 }

@@ -5,7 +5,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
 
-const VERSION = 'demo-7';
+const VERSION = 'demo-8';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
 
 function guardar(clave, valor) { try { valor == null ? localStorage.removeItem(clave) : localStorage.setItem(clave, valor); } catch { /* sin almacenamiento */ } }
@@ -98,6 +98,22 @@ async function sembrar(rpc, comoUsuario) {
   // Historial de cancelaciones: una pre-cuenta cancelada sin pagar.
   const mesa3 = await cliente({ nombre: 'Mesa 3', items: [['BAR-001', 2], ['CAF-010', 1]] });
   await rpc('bpos_anular_cuenta', { p_cuenta: mesa3.id, p_motivo: 'Los clientes se fueron antes de que les sirvieran' });
+
+  // Administración: compras a proveedores, gastos y nómina del mes.
+  await comoUsuario(admin.id);
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const mes1 = `${hoy.slice(0, 8)}01`;
+  await rpc('bpos_guardar_compra', { p: { fecha: mes1, proveedor: 'Bavaria S.A.', proveedor_nit: '860005224-6', factura: 'FE-88213', medio: 'credito', vence: hoy,
+    items: [{ producto_id: p('BAR-001').id, cantidad: 2, empaque: 30, costo_unit: 78000 }] } });
+  await rpc('bpos_guardar_compra', { p: { fecha: hoy, proveedor: 'Postobón', proveedor_nit: '890903939-5', factura: 'PB-4410', medio: 'transferencia', referencia: 'Bancolombia', impuestos: 13680,
+    items: [{ producto_id: p('BAR-012').id, cantidad: 2, empaque: 12, costo_unit: 30000 }, { descripcion: 'Bolsas de hielo', cantidad: 4, costo_unit: 3000 }] } });
+  await rpc('bpos_guardar_gasto', { p: { fecha: mes1, categoria: 'arriendo', descripcion: 'Arriendo del local', beneficiario: 'Inmobiliaria Manga', valor: 6500000, medio: 'transferencia' } });
+  await rpc('bpos_guardar_gasto', { p: { fecha: hoy, categoria: 'servicios', descripcion: 'Energía', beneficiario: 'Afinia', valor: 1240000, medio: 'transferencia' } });
+  await rpc('bpos_guardar_gasto', { p: { fecha: hoy, categoria: 'proveedores', descripcion: 'Limones y hierbabuena', valor: 18000, medio: 'caja' } });
+  await rpc('bpos_guardar_gasto', { p: { fecha: mes1, categoria: 'nomina', descripcion: 'Pago de nómina 16–30 noviembre · Tania Gómez', valor: 1306400, medio: 'transferencia',
+    detalle: { tipo: 'pago', empleado: 'Tania Gómez', cargo: 'Cajera', periodo: '16–30 noviembre', dias: 15, devengado: 1420000, deducciones: 113600 } } });
+  await rpc('bpos_guardar_gasto', { p: { fecha: mes1, categoria: 'nomina', descripcion: 'Seguridad social (PILA) noviembre', valor: 486000, medio: 'transferencia',
+    detalle: { tipo: 'seguridad_social', periodo: 'noviembre' } } });
 }
 
 export async function crearBackendDemo(onProgreso = () => {}) {

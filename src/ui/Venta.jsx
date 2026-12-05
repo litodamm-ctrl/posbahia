@@ -777,7 +777,9 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
       let c = await llamar('bpos_cerrar_cuenta', {
         p_cuenta: cuenta.id, p_cliente_nombre: `${cli.nombre} ${cli.apellido}`.trim() || 'Consumidor final',
         p_cliente_doc: cli.documento.trim() || null, p_ref_factura: factura || null,
-        p_cliente_email: cli.email.trim() || null, p_cliente: clienteId, p_fe: fe ? pideFe : null,
+        p_cliente_email: cli.email.trim() || null, p_cliente: clienteId,
+        // Solo se envía con el módulo encendido (así también funciona con una base sin actualizar).
+        ...(fe ? { p_fe: pideFe } : {}),
       });
       ponerCuenta(c);
       refrescarCatalogo().catch(() => {});

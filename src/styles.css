@@ -101,7 +101,7 @@ textarea { min-height: 70px; resize: vertical; }
   .usuario > .btn:first-child { display: none; }
 }
 .demo-aviso { background: #fff6cf; color: #6b5300; font-size: 13px; padding: 6px max(2vw, 12px); border-bottom: 1px solid #ecd98a; }
-.contenido { overflow: auto; }
+.contenido { overflow: auto; scrollbar-gutter: stable; }
 .pagina { padding: 18px max(2vw, 12px) 40px; max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
 
 /* ---------- Salón ---------- */
@@ -357,10 +357,10 @@ tr.inactivo td { opacity: .5; }
 
 /* v7: pago mixto, factura electrónica por cuenta, turnos, administración */
 .mixto { display: grid; gap: 8px; }
-.mixto-fila { display: grid; grid-template-columns: minmax(132px, 1.2fr) minmax(110px, 1fr) minmax(0, 1.1fr) auto; gap: 6px; align-items: center; }
+.mixto-fila { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; padding-bottom: 6px; border-bottom: 1px dashed var(--linea); }
 .mixto-fila .campo { gap: 0; }
 .mixto-fila select, .mixto-fila input { min-height: 44px; }
-@media (max-width: 560px) { .mixto-fila { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; } .mixto-fila > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; } }
+.mixto-fila .mixto-ref { grid-column: 1 / 3; min-height: 38px; }
 .fe-switch { padding: 8px 10px; border: 1px dashed var(--linea-2); border-radius: 10px; background: var(--papel); }
 .fe-switch.on { border-style: solid; border-color: #d4e59a; background: #f4f9e4; }
 .fe-switch input:disabled { opacity: 1; }
@@ -389,3 +389,10 @@ tr.inactivo td { opacity: .5; }
 @media (max-width: 420px) { .kpis.seis { grid-template-columns: minmax(0, 1fr); } }
 .kpis .tarjeta b { white-space: nowrap; }
 .incrustado { display: grid; gap: 16px; }
+
+/* Pantallas bajas (portátil con el navegador): el botón de cobrar siempre a la vista */
+@media (min-width: 861px) {
+  .ticket .lineas { max-height: clamp(150px, calc(100dvh - 440px), 520px); }
+  .ticket > .tarjeta > .btn.cobrar { position: sticky; bottom: 12px; z-index: 3; box-shadow: 0 8px 22px rgba(12, 59, 69, .22); }
+}
+.modal .cuerpo .btn.cobrar { position: sticky; bottom: 0; z-index: 3; box-shadow: 0 6px 18px rgba(12, 59, 69, .22); }

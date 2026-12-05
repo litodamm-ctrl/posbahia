@@ -101,13 +101,17 @@ function Resumen({ desde, hasta, irA }) {
   const [r, setR] = useState(null);
   useEffect(() => { setR(null); llamar('bpos_resultado', { p_desde: desde, p_hasta: hasta }).then(setR).catch(() => {}); }, [llamar, desde, hasta]);
   if (!r) return <div className="vacio">Calculando…</div>;
+  // Con productos con IVA, los impuestos incluidos son INC + IVA.
+  const hayIva = r.impuestos > r.impoconsumo || r.por_mes.some((m) => m.impuestos > m.impoconsumo);
   const cats = Object.entries(r.gastos_por_categoria).sort((a, b) => b[1] - a[1]);
   const maxCat = Math.max(1, ...cats.map(([, v]) => v));
   return (
     <>
       <div className="kpis seis">
         <div className="tarjeta"><span>Ventas</span><b>{pesos(r.ventas)}</b><span className="peq">{r.cuentas} cuentas · con impoconsumo, sin propinas</span></div>
-        <div className="tarjeta"><span>Impoconsumo (INC)</span><b>{pesos(r.impoconsumo)}</b><span className="peq">incluido en los precios · se declara a la DIAN</span></div>
+        {hayIva
+          ? <div className="tarjeta"><span>Impuestos incluidos</span><b>{pesos(r.impuestos)}</b><span className="peq">INC {pesos(r.impoconsumo)} · IVA {pesos(r.impuestos - r.impoconsumo)} · se declaran a la DIAN</span></div>
+          : <div className="tarjeta"><span>Impoconsumo (INC)</span><b>{pesos(r.impoconsumo)}</b><span className="peq">incluido en los precios · se declara a la DIAN</span></div>}
         <div className="tarjeta"><span>Ventas sin impuestos</span><b>{pesos(r.ventas_sin_impuestos)}</b></div>
         <div className="tarjeta"><span>Compras</span><b>{pesos(r.compras)}</b><button className="btn chico fantasma" onClick={() => irA('compras')}>Ver compras</button></div>
         <div className="tarjeta"><span>Gastos</span><b>{pesos(r.gastos)}</b><span className="peq">nómina {pesos(r.gastos_por_categoria.nomina || 0)}</span></div>
@@ -139,11 +143,11 @@ function Resumen({ desde, hasta, irA }) {
         <section className="tarjeta">
           <h3 style={{ marginBottom: 10 }}>Mes a mes</h3>
           <div className="tabla-wrap"><table className="apilar">
-            <thead><tr><th>Mes</th><th className="n">Ventas</th><th className="n">Impoconsumo</th><th className="n">Compras</th><th className="n">Gastos</th><th className="n">Resultado</th></tr></thead>
+            <thead><tr><th>Mes</th><th className="n">Ventas</th><th className="n">{hayIva ? 'Impuestos' : 'Impoconsumo'}</th><th className="n">Compras</th><th className="n">Gastos</th><th className="n">Resultado</th></tr></thead>
             <tbody>{r.por_mes.map((m) => (
               <tr key={m.desde}>
                 <td data-l="Mes">{MESES[Number(m.desde.slice(5, 7)) - 1]} {m.desde.slice(0, 4)}</td>
-                <td className="n" data-l="Ventas">{pesos(m.ventas)}</td><td className="n" data-l="Impoconsumo">{pesos(m.impoconsumo)}</td>
+                <td className="n" data-l="Ventas">{pesos(m.ventas)}</td><td className="n" data-l={hayIva ? 'Impuestos' : 'Impoconsumo'}>{pesos(hayIva ? m.impuestos : m.impoconsumo)}</td>
                 <td className="n" data-l="Compras">{pesos(m.compras)}</td><td className="n" data-l="Gastos">{pesos(m.gastos)}</td>
                 <td className={`n ${m.resultado < 0 ? 'alerta-txt' : ''}`} data-l="Resultado"><b>{pesos(m.resultado)}</b></td>
               </tr>
@@ -658,7 +662,8 @@ function Nomina({ desde, hasta }) {
 
 /* ---------------------------- Informes ----------------------------- */
 function Informes({ desde, hasta }) {
-  const { llamar, avisar, catalogo } = usePos();
+  const { llamar, avisar, catalogo, config } = usePos();
+  const soloInc = config.impuestos?.solo_inc !== false;
   const [ocupado, setOcupado] = useState(null);
   const rangoArgs = { p_desde: desde, p_hasta: hasta };
   const archivo = (base) => `${base}-bahia-${desde}_${hasta}.csv`;
@@ -733,11 +738,13 @@ function Informes({ desde, hasta }) {
       ]),
     },
     {
-      id: 'impoconsumo', titulo: 'Impoconsumo (INC) para la declaración', desc: 'Ventas, base e impuesto por tarifa; y por mes cuando el rango tiene varios meses.',
+      id: 'impoconsumo', titulo: soloInc ? 'Impoconsumo (INC) para la declaración' : 'Impuestos de las ventas (INC e IVA)',
+      desc: 'Ventas, base e impuesto por tarifa; y por mes cuando el rango tiene varios meses.',
       fn: async () => {
+        const tarifas = (rep, periodo) => rep.impuestos.map((i) => ({ periodo, tarifa: i.impuesto === 'EXENTO' ? 'Sin impuesto' : `${i.impuesto} ${num(i.impuesto_pct)}%`, ventas: i.bruto, base: i.bruto - i.valor, impuesto: i.valor }));
         const [rep, res] = await Promise.all([llamar('bpos_reporte', rangoArgs), llamar('bpos_resultado', rangoArgs)]);
-        const filas = rep.impuestos.map((i) => ({ periodo: `${desde} a ${hasta}`, tarifa: i.impuesto === 'EXENTO' ? 'Sin impuesto' : `${i.impuesto} ${num(i.impuesto_pct)}%`, ventas: i.bruto, base: i.bruto - i.valor, impuesto: i.valor }));
-        for (const m of res.por_mes) filas.push({ periodo: m.desde.slice(0, 7), tarifa: 'INC (todas)', ventas: m.ventas, base: m.ventas - m.impoconsumo, impuesto: m.impoconsumo });
+        const filas = tarifas(rep, `${desde} a ${hasta}`);
+        for (const m of res.por_mes) filas.push(...tarifas(await llamar('bpos_reporte', { p_desde: m.desde, p_hasta: m.hasta }), m.desde.slice(0, 7)));
         guardar('impoconsumo', filas, [{ titulo: 'periodo', valor: 'periodo' }, { titulo: 'tarifa', valor: 'tarifa' }, { titulo: 'ventas', valor: 'ventas' }, { titulo: 'base', valor: 'base' }, { titulo: 'impuesto', valor: 'impuesto' }]);
       },
     },

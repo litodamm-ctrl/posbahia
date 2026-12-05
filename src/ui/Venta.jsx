@@ -863,11 +863,13 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
                       <select aria-label={`Medio de pago ${k + 1}`} value={f.metodo} onChange={(e) => setFila(k, { metodo: e.target.value })}>
                         {METODOS.map((m) => <option key={m} value={m}>{metodoNombre[m]}</option>)}
                       </select>
-                      <Dinero valor={f.monto} onCambio={(v) => setFila(k, { monto: v })} placeholder={faltaMx > 0 ? new Intl.NumberFormat('es-CO').format(faltaMx) : '0'} />
-                      {f.metodo !== 'efectivo'
-                        ? <input aria-label={`Referencia ${k + 1}`} value={f.ref} onChange={(e) => setFila(k, { ref: e.target.value })} maxLength={60} placeholder="Referencia (opcional)" />
-                        : <span className="peq suave">Efectivo</span>}
+                      <Dinero valor={f.monto} onCambio={(v) => setFila(k, { monto: v })}
+                        placeholder={k === filas.length - 1 && faltaMx > 0 ? new Intl.NumberFormat('es-CO').format(faltaMx) : '0'} />
                       <button type="button" className="btn chico fantasma peligro" disabled={filas.length <= 2} onClick={() => quitarFila(k)} aria-label={`Quitar medio ${k + 1}`}>×</button>
+                      {f.metodo !== 'efectivo' && (
+                        <input className="mixto-ref" aria-label={`Referencia ${k + 1}`} value={f.ref} onChange={(e) => setFila(k, { ref: e.target.value })} maxLength={60}
+                          placeholder={`Referencia ${metodoNombre[f.metodo].toLowerCase()} (opcional)`} />
+                      )}
                     </div>
                   ))}
                   <div className="fila entre">
@@ -889,7 +891,7 @@ function CobroModal({ cuenta, onCerrar, onCerrada }) {
                 )}
                 {fe && filas.some((f) => f.metodo === 'tarjeta') && <div className="peq suave">Hay pago con datáfono: la cuenta sale con factura electrónica.</div>}
                 {errorMx && sumaMx > 0 && <div className="peq alerta-txt">{errorMx}</div>}
-                <button className="btn cobrar" disabled={Boolean(errorMx) || ocupado} onClick={pagarMixto}>Registrar {filas.length} pagos · {pesos(sumaMx)}</button>
+                <button className="btn cobrar" disabled={Boolean(errorMx) || ocupado} onClick={pagarMixto}>{sumaMx > 0 ? `Registrar ${filas.length} pagos · ${pesos(sumaMx)}` : 'Escribe el valor de cada medio'}</button>
               </>
             )}
           </div>

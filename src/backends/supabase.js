@@ -44,6 +44,12 @@ export function crearBackendSupabase(url, clave) {
     },
     async gestionUsuarios(datos) { return llamarFuncion('usuarios', datos); },
     async facturacion(datos) { return llamarFuncion('facturacion', datos); },
+    async leerFactura(datos) {
+      const { destino, ...resto } = datos;
+      const j = await llamarFuncion('leer-factura', resto);
+      if (j.error) throw new Error(j.error);
+      return j;
+    },
     async rpc(nombre, args = {}) {
       const { data, error } = await sb.rpc(nombre, args);
       if (error) {

@@ -4,6 +4,7 @@ import shimSql from './demo-shim.sql?raw';
 import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
+import { normalizarFactura } from '../server/leer-factura-core.js';
 
 const VERSION = 'demo-8';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
@@ -172,6 +173,30 @@ export async function crearBackendDemo(onProgreso = () => {}) {
       }
       if (datos.accion === 'consultar') return { cuenta: await rpc('bpos_cuenta', { p_cuenta: datos.cuenta_id }) };
       throw new Error('En la demo no hay PDF de Siigo.');
+    },
+    // Lectura de facturas simulada: en la demo no se envía la foto; devuelve una factura de ejemplo.
+    async leerFactura(datos) {
+      await new Promise((ok) => setTimeout(ok, 900));
+      const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+      const factura = datos.destino === 'gasto'
+        ? normalizarFactura({
+          legible: true, tipo: 'gasto', proveedor: 'Afinia', proveedor_nit: '901380930-2', factura: '7712093', fecha: hoy, forma_pago: 'contado', medio_pago: 'desconocido',
+          items: [{ descripcion: 'Energía activa noviembre', cantidad: 1, valor_unitario: 1186000, valor_total: 1186000 }],
+          subtotal: 1186000, descuento: 0, impuestos: 0, total: 1186000, categoria_gasto: 'servicios', descripcion_gasto: 'Energía noviembre',
+          observaciones: 'Ejemplo de la demo: con la app publicada se lee la foto real.',
+        }, [], hoy)
+        : normalizarFactura({
+          legible: true, tipo: 'compra', proveedor: 'Bavaria S.A.', proveedor_nit: '860005224-6', factura: 'FE-90417', fecha: hoy, vence: hoy,
+          forma_pago: 'credito', medio_pago: 'desconocido',
+          items: [
+            { descripcion: 'Águila Original lata 330 ml canasta x 30', cantidad: 2, unidades_por_empaque: 30, valor_unitario: 78000, valor_total: 156000, codigo_producto: 'BAR-001' },
+            { descripcion: 'Club Colombia Dorada x 24', cantidad: 1, unidades_por_empaque: 24, valor_unitario: 98000, valor_total: 98000, codigo_producto: 'BAR-002' },
+            { descripcion: 'Exhibidor / material POP', cantidad: 1, valor_unitario: 0, valor_total: 0 },
+          ],
+          subtotal: 254000, descuento: 4000, impuestos: 47500, total: 297500,
+          observaciones: 'Ejemplo de la demo: con la app publicada se lee la foto real.',
+        }, (await rpc('bpos_catalogo')).productos.map((p) => ({ codigo: p.codigo, nombre: p.nombre })), hoy);
+      return { factura };
     },
     rpc,
     async reiniciar() {

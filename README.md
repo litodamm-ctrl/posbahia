@@ -27,6 +27,7 @@ Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería,
   - **Ventas**: por área (bar, cafetería, canchas, pro shop), medio de pago, categoría, hora, top de productos, impuestos, control (pre-cuentas canceladas, valores bajados, comprobantes anulados) e historial de cancelaciones.
   - **Compras**: facturas de proveedores con sus renglones. Los productos del inventario suben de existencias (por unidad o por empaque, p. ej. canasta × 30) y quedan con el costo real (IVA y descuento repartidos). Se pagan de contado, con el efectivo de la caja o a crédito (cuentas por pagar con vencimiento). Anular devuelve las existencias.
   - **Gastos**: arriendo, servicios, mantenimiento, publicidad, impuestos y demás; si se pagan con el efectivo de la caja salen como salida de caja.
+  - **Foto de la factura** (compras y gastos): «Tomar foto de la factura» (en celular o tablet abre la cámara) o «Subir foto o PDF». La app lee proveedor, NIT, número, fecha, renglones (reconoce los productos del inventario y las cajas o canastas), descuento, impuestos, total y forma de pago, y llena el formulario. Nada se guarda hasta que el administrador revisa, corrige y confirma; si el total leído no cuadra con los renglones, lo avisa. Hasta 4 páginas por factura.
   - **Nómina**: pagos por empleado con periodo, devengado, deducciones y neto; seguridad social (PILA), prestaciones y liquidaciones.
   - **Informes** para descargar (CSV que abre en Excel): resumen, ventas por comprobante, ventas detalladas, por producto, por día, impoconsumo, compras, cuentas por pagar, gastos, nómina, cierres de caja, turnos de cajeros, cancelaciones, inventario valorizado y clientes.
 - **Ticket térmico** de 80 o 58 mm: pre-cuenta, estado de cuenta (con propina sugerida), comprobante y cierre de caja.
@@ -99,6 +100,16 @@ El ticket se imprime desde el navegador. En el PC de caja:
 5. Al final del día, a la hora que sea: **Caja → Cerrar caja**, cuenta los billetes y cierra. Las cuentas abiertas pasan a la siguiente caja y los turnos abiertos se cierran con ella.
 
 Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe por qué. Queda en el historial y en el cierre. Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
+
+## Lectura de facturas con foto
+
+Usa la API de Claude (Anthropic) desde la función de Netlify `leer-factura`; la llave nunca llega al navegador.
+
+1. En [console.anthropic.com](https://console.anthropic.com) → **API Keys** → crea una llave (y carga saldo en Billing).
+2. En Netlify → **Project configuration → Environment variables**: agrega `ANTHROPIC_API_KEY` (márcala como secreta). Opcional: `ANTHROPIC_MODEL` (por defecto `claude-sonnet-5-5`).
+3. **Deploys → Trigger deploy**.
+
+Solo los administradores pueden usarla. Cada factura cuesta unos pocos centavos de dólar.
 
 ## Facturación electrónica (Siigo)
 

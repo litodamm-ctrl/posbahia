@@ -4,6 +4,7 @@ import { pesos, num, fechaHora, metodoNombre, areaNombre } from '../lib/format.j
 import { escribirCsv, descargar } from '../lib/csv.js';
 import { TIPO_CANCEL } from './Caja.jsx';
 import Reportes from './Reportes.jsx';
+import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
 
 /* ------------------------------------------------------------------ */
 /* Administración: resumen del periodo, compras, gastos, nómina e      */
@@ -260,9 +261,33 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
     referencia: compra?.referencia || '', notas: compra?.notas || '', descuento: '', impuestos: '',
   }));
   const [items, setItems] = useState(() => [renglonVacio()]);
+  const [leida, setLeida] = useState(null);
   const [ocupado, setOcupado] = useState(false);
   const set = (k) => (v) => setF((x) => ({ ...x, [k]: v?.target ? v.target.value : v }));
   const setItem = (i, cambios) => setItems((xs) => xs.map((x, k) => (k === i ? { ...x, ...cambios } : x)));
+  // Lo leído de la foto llena el formulario; el administrador lo revisa antes de registrar.
+  const aplicarLeida = (x) => {
+    setLeida(x);
+    const conocido = proveedores.find((p) => (x.proveedor_nit && p.nit && p.nit.replace(/\D/g, '').slice(0, 9) === x.proveedor_nit.replace(/\D/g, '').slice(0, 9))
+      || (x.proveedor && p.nombre.toLowerCase() === x.proveedor.toLowerCase()));
+    setF((v) => ({
+      ...v,
+      proveedor: conocido?.nombre || x.proveedor || v.proveedor,
+      proveedor_nit: x.proveedor_nit || conocido?.nit || v.proveedor_nit,
+      factura: x.factura || v.factura,
+      fecha: x.fecha || v.fecha,
+      medio: x.forma_pago === 'credito' ? 'credito' : v.medio === 'credito' ? 'transferencia' : v.medio,
+      vence: x.vence || v.vence,
+      descuento: x.descuento || '',
+      impuestos: x.impuestos || '',
+    }));
+    if (x.items.length) {
+      setItems(x.items.map((i) => {
+        const p = i.codigo_producto ? productos.find((q) => q.codigo === i.codigo_producto) : null;
+        return { texto: p ? p.nombre : i.descripcion, producto_id: p?.id || null, cantidad: String(i.cantidad), empaque: String(p ? i.empaque : 1), costo: i.costo_unit, leido: i.descripcion };
+      }));
+    }
+  };
   const elegirTexto = (i, t) => {
     const p = productos.find((x) => x.nombre.toLowerCase() === t.trim().toLowerCase() || (x.codigo && x.codigo.toLowerCase() === t.trim().toLowerCase()));
     setItem(i, { texto: p ? p.nombre : t, producto_id: p?.id || null, costo: p && !items[i].costo && p.costo ? p.costo : items[i].costo });
@@ -301,6 +326,14 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
     </>}>
       <datalist id="lista-proveedores">{proveedores.map((p) => <option key={p.nombre} value={p.nombre}>{p.nit || ''}</option>)}</datalist>
       <datalist id="lista-productos-compra">{productos.map((p) => <option key={p.id} value={p.nombre}>{p.codigo || ''}</option>)}</datalist>
+      {!editar && (
+        <>
+          <LeerFactura destino="compra" onLeida={aplicarLeida} />
+          <AvisoLeida leida={leida} total={total}
+            otroTipo={leida?.tipo === 'gasto' && !leida.items.some((i) => i.codigo_producto)
+              ? 'Parece un gasto (un servicio), no una compra de productos: si es así, regístralo en Gastos.' : null} />
+        </>
+      )}
       <div className="rejilla2">
         <Campo etiqueta="Proveedor"><input list="lista-proveedores" value={f.proveedor} onChange={(e) => elegirProveedor(e.target.value)} maxLength={120} placeholder="Ej. Bavaria, Postobón, Makro" autoFocus /></Campo>
         <Campo etiqueta="NIT del proveedor"><input value={f.proveedor_nit} onChange={set('proveedor_nit')} maxLength={30} placeholder="Opcional" /></Campo>
@@ -321,7 +354,10 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
               <div className="ci" key={i}>
                 <div>
                   <input list="lista-productos-compra" aria-label={`Producto ${i + 1}`} value={x.texto} onChange={(e) => elegirTexto(i, e.target.value)} placeholder="Busca un producto o escribe el concepto" maxLength={160} />
-                  <div className="peq suave">{x.producto_id ? 'Suma al inventario' : x.texto.trim() ? 'Concepto (no suma inventario)' : ''}</div>
+                  <div className="peq suave">
+                    {x.leido && x.leido !== x.texto ? <>Leído: «{x.leido}» · </> : null}
+                    {x.producto_id ? 'Suma al inventario' : x.texto.trim() ? 'Concepto (no suma inventario)' : ''}
+                  </div>
                 </div>
                 <input aria-label={`Cantidad ${i + 1}`} inputMode="decimal" value={x.cantidad} onChange={(e) => setItem(i, { cantidad: e.target.value.replace(/[^\d.,]/g, '') })} />
                 <input aria-label={`Unidades por empaque ${i + 1}`} inputMode="decimal" value={x.producto_id ? x.empaque : ''} disabled={!x.producto_id} placeholder="1"
@@ -541,8 +577,23 @@ function GastoModal({ gasto, nomina, gastos = [], onCerrar, onListo }) {
     dias: det.dias ?? '', devengado: det.devengado ?? '', deducciones: det.deducciones ?? '',
   }));
   const [valorTocado, setValorTocado] = useState(editar);
+  const [leida, setLeida] = useState(null);
   const [ocupado, setOcupado] = useState(false);
   const esNomina = f.categoria === 'nomina';
+  // Lo leído de la foto llena el formulario; el administrador lo revisa antes de guardar.
+  const aplicarLeida = (x) => {
+    setLeida(x);
+    setValorTocado(true);
+    setF((v) => ({
+      ...v,
+      fecha: x.fecha || v.fecha,
+      categoria: nomina ? v.categoria : x.categoria_gasto || v.categoria,
+      descripcion: x.descripcion_gasto || x.items[0]?.descripcion || v.descripcion,
+      beneficiario: x.proveedor || v.beneficiario,
+      valor: x.total || v.valor,
+      referencia: x.factura ? `Fact. ${x.factura}` : v.referencia,
+    }));
+  };
   const conDetalle = esNomina && n.tipo !== 'seguridad_social';
   const neto = Math.max(0, (Number(n.devengado) || 0) - (Number(n.deducciones) || 0));
   const valor = conDetalle && !valorTocado && n.devengado !== '' ? neto : f.valor;
@@ -571,6 +622,14 @@ function GastoModal({ gasto, nomina, gastos = [], onCerrar, onListo }) {
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       <button className="btn primario" disabled={!ok || ocupado} onClick={guardar}>Guardar {Number(valor) > 0 ? pesos(valor) : ''}</button>
     </>}>
+      {!editar && !nomina && (
+        <>
+          <LeerFactura destino="gasto" onLeida={aplicarLeida} />
+          <AvisoLeida leida={leida} total={Number(valor) || 0}
+            otroTipo={leida?.tipo === 'compra' && leida.items.some((i) => i.codigo_producto)
+              ? 'Trae productos del inventario: si es una compra para vender, regístrala en Compras para que sumen existencias.' : null} />
+        </>
+      )}
       {!nomina && (
         <Campo etiqueta="Categoría">
           <select value={f.categoria} onChange={set('categoria')}>{CATEGORIAS.map((c) => <option key={c.valor} value={c.valor}>{c.texto}</option>)}</select>

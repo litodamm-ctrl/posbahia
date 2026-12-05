@@ -396,3 +396,16 @@ tr.inactivo td { opacity: .5; }
   .ticket > .tarjeta > .btn.cobrar { position: sticky; bottom: 12px; z-index: 3; box-shadow: 0 8px 22px rgba(12, 59, 69, .22); }
 }
 .modal .cuerpo .btn.cobrar { position: sticky; bottom: 0; z-index: 3; box-shadow: 0 6px 18px rgba(12, 59, 69, .22); }
+
+/* Foto de la factura en compras y gastos */
+.leer-factura { padding: 10px 12px; border: 1px dashed var(--linea-2); border-radius: 12px; background: var(--fondo, #f7f4ec); }
+.leer-factura.leida { border-style: solid; border-color: #d4e59a; background: #f4f9e4; }
+.leer-factura.error { border-color: #e7b4a8; }
+.miniaturas { display: flex; gap: 6px; flex-wrap: wrap; }
+.miniaturas .mini { width: 56px; height: 72px; padding: 0; border: 1px solid var(--linea); border-radius: 8px; overflow: hidden; background: #fff; cursor: zoom-in; display: grid; place-items: center; font-size: 12px; font-weight: 700; color: var(--suave); }
+.miniaturas .mini img { width: 100%; height: 100%; object-fit: cover; }
+.foto-velo { z-index: 80; cursor: zoom-out; }
+.foto-grande { max-width: min(96vw, 1100px); max-height: 92dvh; border-radius: 10px; background: #fff; box-shadow: 0 20px 60px rgba(0, 0, 0, .35); }
+.aviso-leida { display: grid; gap: 4px; padding: 10px 12px; border-radius: 10px; background: #fff7e6; border: 1px solid #f0d9a8; font-size: 14px; }
+.girando { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: girar .8s linear infinite; vertical-align: -1px; margin-right: 4px; }
+@keyframes girar { to { transform: rotate(360deg); } }

@@ -20,7 +20,7 @@ test('pago mixto atómico, reintentos sin duplicar y FE solo por datáfono',asyn
  await assert.rejects(rpc('bpos_pagar_mixto',{p_cuenta:c.id,p_operacion:op,p_pagos:[{metodo:'efectivo',monto:3000},{metodo:'inventado',monto:5000}]}));
  assert.equal((await rpc('bpos_cuenta',{p_cuenta:c.id})).pagado,0);
  const args={p_cuenta:c.id,p_operacion:op,p_pagos:[{metodo:'efectivo',monto:3000,recibido:5000},{metodo:'tarjeta',monto:5000}]};
- c=await rpc('bpos_pagar_mixto',args);assert.equal(c.saldo,0);assert.equal(c.pagos.length,2);assert.equal(c.pagos[0].cambio,2000);
+ c=await rpc('bpos_pagar_mixto',args);assert.equal(c.saldo,0);assert.equal(c.pagos.length,2);assert.equal(c.pagos.find(p=>p.metodo==='efectivo').cambio,2000);
  c=await rpc('bpos_pagar_mixto',args);assert.equal(c.pagos.length,2);
  c=await rpc('bpos_cerrar_cuenta',{p_cuenta:c.id});assert.equal(c.fe_estado,'pendiente');
  let d=await rpc('bpos_abrir_cuenta',{p_nombre:'Sin datafono'});d=await rpc('bpos_agregar_item',{p_cuenta:d.id,p_producto:prod.id});await rpc('bpos_pagar',{p_cuenta:d.id,p_metodo:'nequi',p_monto:d.total});d=await rpc('bpos_cerrar_cuenta',{p_cuenta:d.id});assert.equal(d.fe_estado,'no_aplica');

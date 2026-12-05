@@ -770,6 +770,22 @@ test('solo impoconsumo: no se pone IVA a un producto y lo importado con IVA entr
   const despues = (await rpc('bpos_catalogo')).productos.find((p) => p.nombre === 'Raqueta');
   assert.deepEqual([despues.impuesto, Number(despues.impuesto_pct)], ['INC', 8]);
   assert.equal((await rpc('bpos_catalogo')).config.impuestos.migrado_inc, true);
+
+  // Apagado de nuevo, con un producto con IVA: al prenderlo desde Ajustes pasa a INC 8 %
+  await rpc('bpos_guardar_config', { p_clave: 'impuestos', p_valor: { solo_inc: false } });
+  await rpc('bpos_guardar_producto', { p: { nombre: 'Overgrip', precio: 15000, impuesto: 'IVA', impuesto_pct: 19 } });
+  await db.exec(schemaSql);
+  assert.equal((await rpc('bpos_catalogo')).productos.find((p) => p.nombre === 'Overgrip').impuesto, 'IVA', 'apagado, correr el esquema no lo cambia');
+  let c = await rpc('bpos_abrir_cuenta', { p_nombre: 'Mesa IVA' });
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  c = await rpc('bpos_agregar_item', { p_cuenta: c.id, p_producto: (await rpc('bpos_catalogo')).productos.find((p) => p.nombre === 'Overgrip').id, p_cantidad: 1 });
+  assert.equal(c.items[0].impuesto, 'IVA');
+  const cfg = await rpc('bpos_guardar_config', { p_clave: 'impuestos', p_valor: { solo_inc: true } });
+  assert.equal(cfg.impuestos.migrado_inc, true);
+  const og = (await rpc('bpos_catalogo')).productos.find((p) => p.nombre === 'Overgrip');
+  assert.deepEqual([og.impuesto, Number(og.impuesto_pct), og.precio], ['INC', 8, 15000]);
+  assert.equal((await rpc('bpos_estado')).cuentas.find((x) => x.id === c.id).items[0].impuesto, 'INC');
+  await rechaza(rpc('bpos_guardar_config', { p_clave: 'impuestos', p_valor: true }), /impuestos inválida/);
 });
 
 // ---------- v6: pagos mixtos, turnos de cajero y gastos ----------

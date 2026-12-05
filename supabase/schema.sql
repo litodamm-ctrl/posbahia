@@ -1847,9 +1847,18 @@ begin
       raise exception 'Para encender la facturación electrónica elige el tipo de documento, el vendedor y al menos el medio de pago Efectivo.';
     end if;
   end if;
+  if p_clave = 'impuestos' and jsonb_typeof(p_valor) <> 'object' then raise exception 'Configuración de impuestos inválida.'; end if;
   insert into public.bpos_config (clave, valor, actualizado_en) values (p_clave, p_valor, now())
   on conflict (clave) do update set valor = excluded.valor, actualizado_en = now();
-  perform public.bpos__aud(v_uid, 'guardar_config', null, jsonb_build_object('clave', p_clave));
+  -- Al prender «solo impoconsumo», lo que tenga IVA pasa a INC 8 % (productos y cuentas abiertas).
+  if p_clave = 'impuestos' and coalesce((p_valor->>'solo_inc')::boolean, true) then
+    update public.bpos_productos set impuesto = 'INC', impuesto_pct = 8, actualizado_en = now() where impuesto = 'IVA';
+    update public.bpos_items i set impuesto = 'INC', impuesto_pct = 8
+      from public.bpos_cuentas c where c.id = i.cuenta_id and c.estado = 'abierta' and i.impuesto = 'IVA';
+    update public.bpos_config set valor = valor || '{"migrado_inc":true}' where clave = 'impuestos';
+    p_valor := p_valor || '{"migrado_inc":true}';
+  end if;
+  perform public.bpos__aud(v_uid, 'guardar_config', null, jsonb_build_object('clave', p_clave, 'valor', case when p_clave = 'impuestos' then p_valor end));
   return jsonb_build_object(p_clave, p_valor);
 end $$;
 

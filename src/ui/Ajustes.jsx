@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { usePos, Campo, Dinero, Seg } from './comun.jsx';
+import { usePos, Campo, Dinero, Seg, Confirmar } from './comun.jsx';
 import { areaNombre } from '../lib/format.js';
 
 export default function Ajustes() {
@@ -341,9 +341,17 @@ function Categorias() {
 
 /** El negocio solo cobra impoconsumo (INC 8 %), incluido en los precios. */
 function Impuestos() {
-  const { config } = usePos();
+  const { config, catalogo, refrescarCatalogo, avisar } = usePos();
   const guardar = useGuardarConfig();
+  const [confirmar, setConfirmar] = useState(false);
   const soloInc = config.impuestos?.solo_inc !== false;
+  const conIva = catalogo.productos.filter((p) => p.impuesto === 'IVA');
+  const cambiar = async () => {
+    try {
+      await guardar('impuestos', { ...(config.impuestos || {}), solo_inc: !soloInc });
+      if (!soloInc && conIva.length) { await refrescarCatalogo(); avisar(`${conIva.length} producto${conIva.length === 1 ? '' : 's'} pasaron a INC 8 %`); }
+    } catch { /* aviso */ }
+  };
   return (
     <section className="tarjeta" style={{ display: 'grid', gap: 10 }}>
       <div className="fila entre">
@@ -356,10 +364,18 @@ function Impuestos() {
           </div>
         </div>
         <button className={`interruptor ${soloInc ? 'on' : ''}`} role="switch" aria-checked={soloInc}
-          onClick={() => guardar('impuestos', { ...(config.impuestos || {}), solo_inc: !soloInc }).catch(() => {})}>
+          onClick={() => (!soloInc && conIva.length ? setConfirmar(true) : cambiar())}>
           <i /><span>{soloInc ? 'Solo INC' : 'INC e IVA'}</span>
         </button>
       </div>
+      {!soloInc && conIva.length > 0 && (
+        <div className="peq suave">Con IVA: {conIva.map((p) => p.nombre).join(', ')}.</div>
+      )}
+      {confirmar && (
+        <Confirmar titulo="Cobrar solo impoconsumo" boton={`Pasar ${conIva.length} a INC 8 %`}
+          mensaje={`Estos productos tienen IVA y pasan a INC 8 % (el precio no cambia): ${conIva.map((p) => p.nombre).join(', ')}.`}
+          onCerrar={() => setConfirmar(false)} onAceptar={async () => { setConfirmar(false); await cambiar(); }} />
+      )}
     </section>
   );
 }

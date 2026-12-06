@@ -365,6 +365,19 @@ create table if not exists public.bpos_compras_items (
 create index if not exists bpos_compras_items_compra on public.bpos_compras_items (compra_id);
 alter table public.bpos_mov_stock add column if not exists compra_id uuid references public.bpos_compras(id);
 
+-- Ventas hechas sin internet: cada equipo las guarda y las sube al volver la conexión.
+-- Una fila por venta subida (el id lo pone el equipo), para no subir dos veces la misma.
+create table if not exists public.bpos_sin_conexion (
+  id uuid primary key,
+  cuenta_id uuid not null references public.bpos_cuentas(id),
+  numero_local text,
+  hecha_en timestamptz,
+  hecha_por text,
+  datos jsonb not null,
+  subida_por uuid references public.bpos_usuarios(user_id),
+  subida_en timestamptz not null default now()
+);
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -375,7 +388,7 @@ begin
   foreach t in array array['bpos_usuarios','bpos_config','bpos_categorias','bpos_productos','bpos_mesas',
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
                            'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
-                           'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items'] loop
+                           'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -2807,6 +2820,140 @@ begin
   end if;
   return v || jsonb_build_object('por_mes', v_meses,
     'por_pagar_total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and not pagada));
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Ventas sin conexión: el equipo las sube al volver el internet.
+-- p: { id, numero_local, nombre, hecha_en, hecha_por, cobrada, propina,
+--      pago: { metodo, monto, recibido, referencia }, items: [{ producto_id, nombre, precio, cantidad }] }
+-- Cobrada: se crea la cuenta, se cobra y se cierra en la caja abierta (inventario y consecutivo como
+-- cualquier venta). Sin cobrar: los productos se suman a la cuenta abierta de ese nombre, o se abre una.
+-- Subir dos veces la misma venta no la duplica.
+-- ---------------------------------------------------------------------
+create or replace function public.bpos_venta_sin_conexion(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_caja uuid := public.bpos__turno_abierto();
+  v_id uuid;
+  v_ya uuid;
+  v_cobrada boolean := coalesce((p->>'cobrada')::boolean, false);
+  v_nombre text := left(regexp_replace(btrim(coalesce(p->>'nombre', '')), '\s+', ' ', 'g'), 80);
+  v_base text;
+  v_n int := 1;
+  v_num text := left(btrim(coalesce(p->>'numero_local', '')), 30);
+  v_por text := left(btrim(coalesce(p->>'hecha_por', '')), 80);
+  v_hecha timestamptz;
+  v_abierta timestamptz;
+  v_cuenta uuid;
+  v_nota text;
+  v_metodo text := coalesce(p->'pago'->>'metodo', '');
+  v_monto bigint;
+  v_recibido bigint;
+  v_propina bigint := 0;
+  v_saldo bigint;
+  v_prod public.bpos_productos;
+  v_items int := 0;
+  x jsonb;
+  v_precio bigint;
+  v_cant numeric;
+  r jsonb;
+begin
+  begin
+    v_id := (p->>'id')::uuid;
+  exception when others then v_id := null;
+  end;
+  if v_id is null then raise exception 'Venta sin conexión inválida.'; end if;
+  -- Ya subida: se devuelve lo que quedó
+  select cuenta_id into v_ya from public.bpos_sin_conexion where id = v_id;
+  if v_ya is not null then
+    return jsonb_build_object('ya_estaba', true, 'cuenta', public.bpos__cuenta_json(v_ya));
+  end if;
+  if v_caja is null then raise exception 'Abre la caja para subir las ventas hechas sin conexión.'; end if;
+  if jsonb_typeof(p->'items') is distinct from 'array' or jsonb_array_length(p->'items') = 0 then
+    raise exception 'La venta sin conexión no tiene productos.';
+  end if;
+  if jsonb_array_length(p->'items') > 200 then raise exception 'Demasiados productos en una venta.'; end if;
+  begin
+    v_hecha := (p->>'hecha_en')::timestamptz;
+  exception when others then v_hecha := null;
+  end;
+  -- La hora del equipo vale si cae dentro de esta caja; si no, la de ahora.
+  select abierto_en into v_abierta from public.bpos_turnos where id = v_caja;
+  if v_hecha is null or v_hecha < v_abierta or v_hecha > now() then v_hecha := now(); end if;
+  v_nota := 'Venta sin conexión' || case when v_num <> '' then ' ' || v_num else '' end
+            || ' · ' || to_char(v_hecha at time zone 'America/Bogota', 'DD/MM HH24:MI')
+            || case when v_por <> '' then ' · ' || v_por else '' end;
+
+  if v_cobrada then
+    if v_metodo not in ('efectivo', 'tarjeta', 'transferencia', 'nequi', 'daviplata', 'otro') then
+      raise exception 'Medio de pago no válido.';
+    end if;
+    if v_nombre = '' then v_nombre := 'Venta sin conexión'; end if;
+    v_base := v_nombre;
+    while exists (select 1 from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre)) loop
+      v_n := v_n + 1;
+      v_nombre := left(v_base, 60) || ' · sin conexión' || case when v_n > 2 then ' ' || (v_n - 1) else '' end;
+    end loop;
+  else
+    if v_nombre = '' then raise exception 'La cuenta sin conexión no tiene nombre.'; end if;
+    select id into v_cuenta from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre) for update;
+  end if;
+  if v_cuenta is null then
+    insert into public.bpos_cuentas (nombre, notas, abierta_por, abierta_en)
+    values (v_nombre, v_nota, v_uid, v_hecha) returning id into v_cuenta;
+    perform public.bpos__aud(v_uid, 'abrir_cuenta', v_cuenta, jsonb_build_object('nombre', v_nombre, 'sin_conexion', v_num));
+  end if;
+
+  for x in select value from jsonb_array_elements(p->'items') loop
+    begin
+      v_precio := (x->>'precio')::bigint;
+      v_cant := (x->>'cantidad')::numeric;
+    exception when others then v_precio := null;
+    end;
+    if v_precio is null or v_precio < 0 or v_precio > 100000000 or v_cant is null or v_cant <= 0 or v_cant > 1000 then
+      raise exception 'Revisa el precio o la cantidad de %.', coalesce(x->>'nombre', 'un producto');
+    end if;
+    v_prod := null;
+    begin
+      select * into v_prod from public.bpos_productos where id = (x->>'producto_id')::uuid;
+    exception when others then v_prod := null;
+    end;
+    insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por, creado_en)
+    values (v_cuenta, v_prod.id, left(coalesce(nullif(btrim(x->>'nombre'), ''), v_prod.nombre, 'Producto'), 120), v_precio, v_cant,
+            coalesce(v_prod.impuesto, 'INC'), coalesce(v_prod.impuesto_pct, 8),
+            case when v_cobrada then null else 'Sin conexión' || case when v_num <> '' then ' ' || v_num else '' end end,
+            v_uid, v_hecha);
+    v_items := v_items + 1;
+  end loop;
+
+  if v_cobrada then
+    begin
+      v_propina := coalesce(nullif(p->>'propina', '')::bigint, 0);
+    exception when others then v_propina := -1;
+    end;
+    if v_propina < 0 then raise exception 'Propina inválida.'; end if;
+    if v_propina > 0 then perform public.bpos_propina(v_cuenta, v_propina); end if;
+    select saldo into v_saldo from public.bpos__totales(v_cuenta);
+    begin
+      v_monto := (p->'pago'->>'monto')::bigint;
+      v_recibido := nullif(p->'pago'->>'recibido', '')::bigint;
+    exception when others then v_monto := null;
+    end;
+    if v_monto is distinct from v_saldo then
+      raise exception 'El cobro sin conexión (%) no coincide con el total (%).', public.bpos__pesos(coalesce(v_monto, 0)), public.bpos__pesos(v_saldo);
+    end if;
+    perform public.bpos_pagar(v_cuenta, v_metodo, v_saldo, greatest(coalesce(v_recibido, v_saldo), v_saldo), nullif(p->'pago'->>'referencia', ''));
+    perform public.bpos_cerrar_cuenta(v_cuenta);
+    update public.bpos_cuentas set cerrada_en = v_hecha, notas = left(v_nota, 300) where id = v_cuenta;
+    update public.bpos_pagos set creado_en = v_hecha where cuenta_id = v_cuenta;
+  end if;
+
+  insert into public.bpos_sin_conexion (id, cuenta_id, numero_local, hecha_en, hecha_por, datos, subida_por)
+  values (v_id, v_cuenta, nullif(v_num, ''), v_hecha, nullif(v_por, ''), p, v_uid);
+  perform public.bpos__aud(v_uid, 'venta_sin_conexion', v_cuenta,
+    jsonb_build_object('numero_local', v_num, 'cobrada', v_cobrada, 'productos', v_items, 'hecha_por', v_por));
+  return jsonb_build_object('ya_estaba', false, 'cuenta', public.bpos__cuenta_json(v_cuenta));
 end $$;
 
 -- ---------------------------------------------------------------------

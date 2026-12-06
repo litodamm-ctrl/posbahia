@@ -966,4 +966,4 @@ function FacturaElectronica({ cuenta }) {
   );
 }
 
-export { Totales };
+export { Totales, Catalogo };

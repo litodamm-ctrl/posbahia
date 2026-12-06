@@ -5,6 +5,7 @@ import schemaSql from '../../supabase/schema.sql?raw';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from './pglite-core.js';
 import { armarFactura } from '../server/facturacion-core.js';
 import { normalizarFactura } from '../server/leer-factura-core.js';
+import { errorSinConexion } from '../lib/sinConexion.js';
 
 const VERSION = 'demo-8';
 const CLAVE_SESION = 'bahia-pos-demo-sesion';
@@ -198,7 +199,13 @@ export async function crearBackendDemo(onProgreso = () => {}) {
         }, (await rpc('bpos_catalogo')).productos.map((p) => ({ codigo: p.codigo, nombre: p.nombre })), hoy);
       return { factura };
     },
-    rpc,
+    // Para probar las ventas sin conexión en la demo: localStorage «bahia-demo-sin-conexion» = '1'.
+    async rpc(nombre, args) {
+      let simular = false;
+      try { simular = localStorage.getItem('bahia-demo-sin-conexion') === '1'; } catch { /* nada */ }
+      if (simular) throw errorSinConexion();
+      return rpc(nombre, args);
+    },
     async reiniciar() {
       await db.close?.();
       try { indexedDB.deleteDatabase('/pglite/bahia-pos-demo-3'); } catch { /* nada */ }

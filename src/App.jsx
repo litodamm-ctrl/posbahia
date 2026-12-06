@@ -9,6 +9,10 @@ import Inventario from './ui/Inventario.jsx';
 import Clientes from './ui/Clientes.jsx';
 import Ajustes from './ui/Ajustes.jsx';
 import Administracion from './ui/Admin.jsx';
+import VentaSinConexion, { SinConexionAviso, PendientesSinConexion } from './ui/VentaSinConexion.jsx';
+import {
+  esSinConexion, guardarCatalogo, leerCatalogo, guardarEstado, leerEstado, leerCola, guardarCola, subirCola,
+} from './lib/sinConexion.js';
 
 const VISTAS = [
   { id: 'venta', texto: 'Venta' },
@@ -142,6 +146,21 @@ function Pos({ backend, onSalir }) {
   const [tirilla, setTirilla] = useState(null);
   const [errorCarga, setErrorCarga] = useState(null);
   const [cambiandoClave, setCambiandoClave] = useState(false);
+  // Sin internet: se vende en este equipo y se sube al volver la conexión.
+  const [sinConexion, setSinConexion] = useState(false);
+  const [desde, setDesde] = useState(null);
+  const [cola, setColaEstado] = useState(leerCola);
+  const [subiendo, setSubiendo] = useState(false);
+  const cambiarCola = useCallback((fn) => {
+    const nueva = fn(leerCola());
+    guardarCola(nueva);
+    setColaEstado(nueva);
+    return nueva;
+  }, []);
+  const marcarSinConexion = useCallback((v) => {
+    setSinConexion(v);
+    setDesde((d) => (v ? d || new Date().toISOString() : null));
+  }, []);
   // Pestaña de cliente abierta (se recuerda en este equipo).
   const [cuentaSel, setCuentaSelEstado] = useState(() => { try { return localStorage.getItem('bahia-pos-cuenta'); } catch { return null; } });
   const setCuentaSel = useCallback((id) => {
@@ -157,13 +176,21 @@ function Pos({ backend, onSalir }) {
   }, []);
 
   const refrescar = useCallback(async () => {
-    const e = await backend.rpc('bpos_estado');
-    setEstado(e);
-    return e;
-  }, [backend]);
+    try {
+      const e = await backend.rpc('bpos_estado');
+      setEstado(e);
+      guardarEstado(e);
+      marcarSinConexion(false);
+      return e;
+    } catch (err) {
+      if (esSinConexion(err)) marcarSinConexion(true);
+      throw err;
+    }
+  }, [backend, marcarSinConexion]);
   const refrescarCatalogo = useCallback(async () => {
     const c = await backend.rpc('bpos_catalogo');
     setCatalogo(c);
+    guardarCatalogo(c);
     return c;
   }, [backend]);
 
@@ -188,12 +215,54 @@ function Pos({ backend, onSalir }) {
   }, []);
 
   useEffect(() => {
-    Promise.all([refrescar(), refrescarCatalogo()]).catch((e) => setErrorCarga(e.message));
-  }, [refrescar, refrescarCatalogo]);
+    Promise.all([refrescar(), refrescarCatalogo()]).catch((e) => {
+      // Sin internet al abrir: se trabaja con lo último que se guardó en este equipo.
+      const [ce, cc] = [leerEstado(), leerCatalogo()];
+      if (esSinConexion(e) && ce?.yo && cc?.productos) {
+        setEstado((x) => x || { ...ce, ahora: new Date().toISOString() });
+        setCatalogo((x) => x || cc);
+        marcarSinConexion(true);
+      } else if (esSinConexion(e)) {
+        setErrorCarga('No hay conexión a internet y este equipo todavía no tiene el catálogo guardado. Conéctate una vez para poder vender sin internet.');
+      } else setErrorCarga(e.message);
+    });
+  }, [refrescar, refrescarCatalogo, marcarSinConexion]);
+
+  // El navegador avisa cuando se cae o vuelve la red: se revisa de una vez.
+  useEffect(() => {
+    const caida = () => marcarSinConexion(true);
+    const vuelta = () => { refrescar().catch(() => {}); };
+    window.addEventListener('offline', caida);
+    window.addEventListener('online', vuelta);
+    return () => { window.removeEventListener('offline', caida); window.removeEventListener('online', vuelta); };
+  }, [refrescar, marcarSinConexion]);
+
+  // Al volver la conexión se suben las ventas hechas sin internet (las que quedaron con error esperan «Reintentar»).
+  const porSubir = cola.cuentas.filter((c) => !c.error && (c.cobrada || c.items.length > 0)).length;
+  const subirPendientes = useCallback(async () => {
+    setSubiendo(true);
+    try {
+      const r = await subirCola((p) => backend.rpc('bpos_venta_sin_conexion', { p }));
+      setColaEstado(leerCola());
+      if (r.subidas) avisar(`Se subieron ${r.subidas} venta${r.subidas === 1 ? '' : 's'} hecha${r.subidas === 1 ? '' : 's'} sin conexión`);
+      if (r.errores) avisar(`${r.errores} venta${r.errores === 1 ? '' : 's'} sin conexión no se pudo subir: revísala en Venta.`, 'error');
+      if (r.sinConexion) marcarSinConexion(true);
+      if (r.espera) avisar(`Ventas sin conexión por subir: ${r.espera}`, 'error');
+      if (r.subidas) refrescar().catch(() => {});
+    } finally { setSubiendo(false); }
+  }, [backend, avisar, refrescar, marcarSinConexion]);
+  useEffect(() => {
+    if (!sinConexion && estado && porSubir > 0 && !subiendo) subirPendientes();
+  }, [sinConexion, estado?.turno?.id, porSubir]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Sincroniza con los otros equipos (tablet, PC de caja) cada pocos segundos.
   useEffect(() => {
-    const t = setInterval(() => { if (document.visibilityState === 'visible') refrescar().catch(() => {}); }, 5000);
+    let enCurso = false;
+    const t = setInterval(() => {
+      if (document.visibilityState !== 'visible' || enCurso) return;
+      enCurso = true;
+      refrescar().catch(() => {}).finally(() => { enCurso = false; });
+    }, 5000);
     const c = setInterval(() => { if (document.visibilityState === 'visible') refrescarCatalogo().catch(() => {}); }, 60000);
     return () => { clearInterval(t); clearInterval(c); };
   }, [refrescar, refrescarCatalogo]);
@@ -228,7 +297,9 @@ function Pos({ backend, onSalir }) {
     backend, estado, catalogo, refrescar, refrescarCatalogo, llamar, ponerCuenta, avisar, imprimir, ir, cuentaSel, setCuentaSel,
     esAdmin: estado?.yo?.rol === 'admin',
     config: catalogo?.config || {},
-  }), [backend, estado, catalogo, refrescar, refrescarCatalogo, llamar, ponerCuenta, avisar, imprimir, cuentaSel, setCuentaSel]);
+    sinConexion, desde, cola, cambiarCola, subirPendientes, subiendo,
+  }), [backend, estado, catalogo, refrescar, refrescarCatalogo, llamar, ponerCuenta, avisar, imprimir, cuentaSel, setCuentaSel,
+    sinConexion, desde, cola, cambiarCola, subirPendientes, subiendo]);
 
   if (errorCarga) {
     return (
@@ -264,6 +335,8 @@ function Pos({ backend, onSalir }) {
               ))}
             </nav>
             {ctx.config.facturacion?.activa && <span className="fe-pill" title="Facturación electrónica encendida">FE</span>}
+            {sinConexion && <button className="sin-red-pill" onClick={() => ir('venta')} title="Las ventas se guardan en este equipo y se suben al volver el internet">Sin conexión{porSubir ? ` · ${porSubir} por subir` : ''}</button>}
+            {!sinConexion && cola.cuentas.length > 0 && <button className="sin-red-pill subiendo" onClick={() => ir('venta')}>{subiendo ? 'Subiendo ventas…' : `${cola.cuentas.length} venta${cola.cuentas.length === 1 ? '' : 's'} sin subir`}</button>}
             <button className={`estado-caja ${estado.turno ? '' : 'cerrada'}`} onClick={() => ir('caja')}>
               <i />{estado.turno ? `Caja ${estado.turno.numero} abierta` : 'Caja cerrada'}
             </button>
@@ -284,12 +357,17 @@ function Pos({ backend, onSalir }) {
           )}
         </div>
         <main className="contenido">
-          {actual === 'venta' && <Venta />}
-          {actual === 'caja' && <Caja />}
-          {actual === 'clientes' && <Clientes />}
-          {actual === 'inventario' && <Inventario />}
-          {actual === 'admin' && <Administracion />}
-          {actual === 'ajustes' && <Ajustes />}
+          {!sinConexion && cola.cuentas.length > 0 && actual === 'venta' && <PendientesSinConexion />}
+          {sinConexion ? (actual === 'venta' ? <VentaSinConexion /> : <SinConexionAviso />) : (
+            <>
+              {actual === 'venta' && <Venta />}
+              {actual === 'caja' && <Caja />}
+              {actual === 'clientes' && <Clientes />}
+              {actual === 'inventario' && <Inventario />}
+              {actual === 'admin' && <Administracion />}
+              {actual === 'ajustes' && <Ajustes />}
+            </>
+          )}
         </main>
       </div>
       {toast && <div className={`toast ${toast.tipo === 'error' ? 'error' : ''}`} role="status">{toast.texto}</div>}

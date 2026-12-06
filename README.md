@@ -103,6 +103,24 @@ Tirillas de caja: el **cuadre parcial**, el **cuadre y cierre de caja** y la **e
 
 Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe por qué. Queda en el historial y en el cierre. Solo el administrador anula cuentas cobradas, y solo de la caja abierta (devuelve inventario y saca el pago del efectivo esperado).
 
+## Ventas sin internet
+
+Si se cae el internet, la app sigue abriendo (queda guardada en el equipo) y **Venta** pasa a modo sin conexión:
+cuentas y ventas rápidas con el catálogo guardado, cobro con un medio de pago, pre-cuenta y comprobante con número
+propio del equipo (`SC-XXX-0001`). Las cuentas abiertas de antes se ven y se les puede sumar consumo. Al volver la
+conexión todo se sube solo a la caja abierta (`bpos_venta_sin_conexion`, sin duplicar): las cobradas quedan como
+ventas cerradas con su hora real y las sin cobrar se suman a la cuenta del mismo nombre. Las demás pestañas esperan
+a que vuelva la conexión. Para que funcione, el equipo debe haber abierto el POS con internet al menos una vez y no
+cerrar sesión ni borrar los datos del navegador. Las canchas y el pago mixto se registran con internet.
+
+## Gastos de caja y nómina desde Excel
+
+- **Caja → Registrar gasto** (también cajeros): gasto pagado con el efectivo de la caja, con foto de la factura opcional.
+  Sale en el cuadre y en Administración → Gastos. Anularlo es del administrador.
+- **Administración → Nómina → Cargar nómina desde Excel**: `.xlsx` o CSV, una fila por pago (plantilla en
+  `public/plantilla-nomina.xlsx`). Se revisa cada fila (también repetidos de empleado, periodo y tipo) y se registra todo junto.
+- **Inventario → Importar** acepta el Excel de Siigo directamente.
+
 ## Lectura de facturas con foto
 
 Usa la API de Claude (Anthropic) desde la función de Netlify `leer-factura`; la llave nunca llega al navegador.

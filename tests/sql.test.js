@@ -1115,3 +1115,59 @@ test('nómina con detalle y resultado del periodo: ventas sin impoconsumo menos 
   const turnos = await rpc('bpos_turnos_cajero', { p_desde: hoy, p_hasta: hoy });
   assert.equal(turnos.length, 1);
 });
+
+// ---------- Ventas sin conexión ----------
+test('ventas sin conexión: cobradas se cierran en la caja, sin cobrar se suman a la cuenta y no se suben dos veces', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const prod = (codigo) => cat.productos.find((p) => p.codigo === codigo);
+  await rpc('bpos_entrada_stock', { p_producto: prod('BAR-001').id, p_cantidad: 50, p_costo: 3500, p_motivo: 'Compra' });
+  await comoUsuario(CAJERO.id);
+  const id = () => crypto.randomUUID();
+  const cerveza = (cantidad, precio = 8000) => ({ producto_id: prod('BAR-001').id, nombre: 'Cerveza nacional', precio, cantidad });
+  const venta = { id: id(), numero_local: 'SC-AB1-0001', nombre: 'Mesa 4', hecha_en: new Date().toISOString(), hecha_por: 'Tania',
+    cobrada: true, propina: 2400, pago: { metodo: 'efectivo', monto: 26400, recibido: 30000 }, items: [cerveza(3)] };
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: venta }), /Abre la caja/);
+  await rpc('bpos_abrir_turno', { p_base: 100000 });
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: { ...venta, id: 'x' } }), /inválida/);
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: { ...venta, items: [] } }), /no tiene productos/);
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: { ...venta, pago: { metodo: 'bitcoin', monto: 26400 } } }), /Medio de pago/);
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: { ...venta, pago: { metodo: 'efectivo', monto: 20000 } } }), /no coincide/);
+
+  // Ya hay una cuenta abierta «Mesa 4»: la cobrada no choca con ella
+  let abierta = await cuentaCon(rpc, 'Mesa 4', [['BAR-001', 1]]);
+  let r = await rpc('bpos_venta_sin_conexion', { p: venta });
+  assert.equal(r.ya_estaba, false);
+  assert.equal(r.cuenta.estado, 'pagada');
+  assert.equal(r.cuenta.nombre, 'Mesa 4 · sin conexión');
+  assert.equal(r.cuenta.total, 26400);
+  assert.equal(r.cuenta.propina, 2400);
+  assert.match(r.cuenta.notas, /^Venta sin conexión SC-AB1-0001 · \d\d\/\d\d \d\d:\d\d · Tania$/);
+  assert.ok(r.cuenta.numero > 0, 'lleva consecutivo');
+  const res = await rpc('bpos_turno_resumen');
+  assert.equal(res.efectivo_esperado, 100000 + 26400);
+  const kardex = await rpc('bpos_catalogo');
+  assert.equal(Number(kardex.productos.find((p) => p.codigo === 'BAR-001').stock), 47);
+
+  // Subirla otra vez no duplica
+  const again = await rpc('bpos_venta_sin_conexion', { p: venta });
+  assert.equal(again.ya_estaba, true);
+  assert.equal(again.cuenta.id, r.cuenta.id);
+  assert.equal((await rpc('bpos_turno_resumen')).efectivo_esperado, 126400);
+
+  // Sin cobrar: se suma a la cuenta abierta del mismo nombre (sin importar mayúsculas)
+  r = await rpc('bpos_venta_sin_conexion', { p: { id: id(), numero_local: 'SC-AB1-0002', nombre: ' mesa  4 ', cobrada: false, items: [cerveza(2), { producto_id: 'no-existe', nombre: 'Empanada', precio: 3000, cantidad: 2 }] } });
+  assert.equal(r.cuenta.id, abierta.id);
+  assert.equal(r.cuenta.estado, 'abierta');
+  assert.equal(r.cuenta.total, 8000 + 16000 + 6000);
+  assert.equal(r.cuenta.items.filter((i) => i.nota === 'Sin conexión SC-AB1-0002').length, 2);
+  // Sin cobrar y sin cuenta: se abre
+  r = await rpc('bpos_venta_sin_conexion', { p: { id: id(), nombre: 'Andrés', cobrada: false, items: [cerveza(1)] } });
+  assert.equal(r.cuenta.nombre, 'Andrés');
+  assert.equal(r.cuenta.estado, 'abierta');
+  // Una hora fuera de la caja (reloj del equipo mal) queda con la hora de subida
+  r = await rpc('bpos_venta_sin_conexion', { p: { ...venta, id: id(), nombre: '', hecha_en: '2020-01-01T00:00:00Z', propina: 0, pago: { metodo: 'tarjeta', monto: 24000 } } });
+  assert.equal(r.cuenta.nombre, 'Venta sin conexión');
+  assert.ok(Date.now() - new Date(r.cuenta.cerrada_en).getTime() < 60000);
+});

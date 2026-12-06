@@ -78,6 +78,7 @@ export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct, consumi
   const nombre = (cerrada ? cuenta.cliente_nombre || cuenta.nombre : cuenta.nombre) || '';
   const sinCliente = !cuenta.cliente_doc && (!nombre || /^(consumidor final|venta rápida)/i.test(nombre));
   const titulo = !cerrada ? ['Pre-cuenta', null]
+    : cuenta.sin_conexion ? ['Comprobante sin conexión', cuenta.numero_local]
     : cuenta.fe_numero ? ['Factura Electrónica de Venta', `No. ${cuenta.fe_numero}`]
       : ['Comprobante de Venta', `No. ${String(cuenta.numero ?? '').padStart(6, '0')}`];
   const aPagar = !cerrada && cuenta.pagado > 0 ? cuenta.saldo : cuenta.total;
@@ -129,6 +130,7 @@ export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct, consumi
       <div className="c pie">
         {!cerrada ? 'Pre-cuenta: no es documento de pago.'
           : cuenta.fe_numero ? 'Representación impresa de la factura electrónica. La factura llega al correo del cliente.'
+            : cuenta.sin_conexion ? 'Venta registrada sin internet. Documento interno; queda en el sistema al volver la conexión.'
             : 'Documento interno. No es factura electrónica.'}
       </div>
       {negocio?.pie && <div className="c">{negocio.pie}</div>}

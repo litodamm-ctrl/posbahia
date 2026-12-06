@@ -413,3 +413,10 @@ tr.inactivo td { opacity: .5; }
 .aviso-leida { display: grid; gap: 4px; padding: 10px 12px; border-radius: 10px; background: #fff7e6; border: 1px solid #f0d9a8; font-size: 14px; }
 .girando { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: girar .8s linear infinite; vertical-align: -1px; margin-right: 4px; }
 @keyframes girar { to { transform: rotate(360deg); } }
+
+/* Sin internet */
+.sin-red-pill { border: 0; border-radius: 999px; padding: 6px 12px; font-weight: 800; font-size: 13px; cursor: pointer;
+  background: #f4a62a; color: #2b1a00; white-space: nowrap; }
+.sin-red-pill.subiendo { background: #fde7b0; }
+.aviso-sin-red { background: #fff4dc; border: 1px solid #f1cf86; border-radius: 12px; padding: 12px 14px; line-height: 1.45; }
+.aviso-sin-red .peq { margin-top: 4px; }

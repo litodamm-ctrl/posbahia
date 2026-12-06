@@ -45,8 +45,7 @@ export function crearBackendSupabase(url, clave) {
     async gestionUsuarios(datos) { return llamarFuncion('usuarios', datos); },
     async facturacion(datos) { return llamarFuncion('facturacion', datos); },
     async leerFactura(datos) {
-      const { destino, ...resto } = datos;
-      const j = await llamarFuncion('leer-factura', resto);
+      const j = await llamarFuncion('leer-factura', datos);
       if (j.error) throw new Error(j.error);
       return j;
     },

@@ -42,11 +42,15 @@ const pedir = (body, token = 'tok') => new Request('https://pos/.netlify/functio
 });
 const FOTO = { tipo: 'image/jpeg', datos: 'aGVsbG8=' };
 
-test('función: solo administradores, con llave y fotos válidas', async () => {
+test('función: compras solo administradores, gastos cualquier usuario; con llave y fotos válidas', async () => {
   const sinLlave = crearHandlerLeerFactura({ env: { ...ENV, ANTHROPIC_API_KEY: '' }, createClient: supabase() });
   assert.equal((await sinLlave(pedir({ archivos: [FOTO] }))).status, 501);
   const cajero = crearHandlerLeerFactura({ env: ENV, createClient: supabase('cajero'), fetchImpl: () => assert.fail('no llama a Claude') });
-  assert.equal((await cajero(pedir({ archivos: [FOTO] }))).status, 403);
+  assert.equal((await cajero(pedir({ archivos: [FOTO] }))).status, 403, 'compras: solo administrador');
+  assert.equal((await cajero(pedir({ destino: 'compra', archivos: [FOTO] }))).status, 403);
+  assert.equal((await cajero(pedir({ destino: 'gasto', archivos: [] }))).status, 400, 'gastos: el cajero sí pasa');
+  const sinUsuario = crearHandlerLeerFactura({ env: ENV, createClient: supabase(null), fetchImpl: () => assert.fail('no llama a Claude') });
+  assert.equal((await sinUsuario(pedir({ destino: 'gasto', archivos: [FOTO] }))).status, 401);
   const h = crearHandlerLeerFactura({ env: ENV, createClient: supabase(), fetchImpl: () => assert.fail('no llama a Claude') });
   assert.equal((await h(pedir({ archivos: [] }))).status, 400);
   assert.equal((await h(pedir({ archivos: [{ tipo: 'text/html', datos: 'aGVsbG8=' }] }))).status, 400);

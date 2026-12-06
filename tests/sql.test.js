@@ -914,6 +914,35 @@ test('gastos: nómina, arriendo y demás; si salen de la caja cuadran en el arqu
   await rechaza(rpc('bpos_gastos', { p_desde: '2025-01-01', p_hasta: '2026-12-31' }), /400 días/);
 });
 
+test('gastos desde la caja: el cajero los registra, salen del efectivo y los ve el administrador', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_gasto_caja', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 1000 } }), /Abre la caja/);
+  await rpc('bpos_abrir_turno', { p_base: 50000 });
+  await rechaza(rpc('bpos_gasto_caja', { p: { categoria: 'nomina', descripcion: 'Quincena', valor: 1000 } }), /categoría/);
+  await rechaza(rpc('bpos_gasto_caja', { p: { categoria: 'proveedores', descripcion: ' ', valor: 1000 } }), /qué se pagó/);
+  await rechaza(rpc('bpos_gasto_caja', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 'x' } }), /valor/);
+  await rechaza(rpc('bpos_gasto_caja', { p: { categoria: 'proveedores', descripcion: 'Hielo', valor: 60000 } }), /no alcanza/);
+  const r = await rpc('bpos_gasto_caja', { p: { categoria: 'proveedores', descripcion: 'Hielo  y limones', beneficiario: 'Tienda La 30', valor: 18000, referencia: 'Fact. 77' } });
+  assert.equal(r.gasto.medio, 'caja');
+  assert.equal(r.gasto.descripcion, 'Hielo y limones');
+  assert.equal(r.gasto.por, 'Caja bar');
+  assert.equal(r.resumen.efectivo_esperado, 32000);
+  assert.equal(r.resumen.movimientos.at(-1).motivo, 'Gasto · Proveedores y compras: Hielo y limones');
+  // Quedó en su turno de cajero
+  const mio = (await rpc('bpos_estado')).mi_turno;
+  assert.ok(mio, 'registrar el gasto abre el turno del cajero');
+  // El cajero no ve ni anula la lista de gastos; el administrador sí
+  await rechaza(rpc('bpos_anular_gasto', { p_gasto: r.gasto.id, p_motivo: 'Equivocado' }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const g = await rpc('bpos_gastos', { p_desde: r.gasto.fecha, p_hasta: r.gasto.fecha });
+  assert.equal(g.gastos.length, 1);
+  assert.equal(g.gastos[0].beneficiario, 'Tienda La 30');
+  assert.equal(g.gastos[0].caja_abierta, true);
+  await rpc('bpos_anular_gasto', { p_gasto: r.gasto.id, p_motivo: 'Equivocado' });
+  assert.equal((await rpc('bpos_turno_resumen')).efectivo_esperado, 50000);
+});
+
 // ---------- v7: factura electrónica por cuenta, compras, nómina y resultado ----------
 test('factura electrónica: apagada en cada cuenta, salvo que el cliente la pida o pague con datáfono', async () => {
   const { rpc, comoUsuario } = await nuevaBase();
@@ -1009,6 +1038,52 @@ test('compras: la factura del proveedor sube existencias y costo, se paga de con
   lista = await rpc('bpos_compras', { p_desde: hoy, p_hasta: hoy });
   assert.equal(lista.total, 159000 + 72000);
   assert.equal(lista.compras.length, 3);
+});
+
+test('nómina desde archivo: revisa sin guardar, registra todo o nada y no repite empleado y periodo', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  const fila = (fila, empleado, valor, extra = {}) => ({
+    fila, fecha: hoy, descripcion: `Pago de nómina Nov · ${empleado}`, beneficiario: empleado, valor, medio: 'transferencia',
+    detalle: { tipo: 'pago', empleado, documento: '1.047-000 01', periodo: 'Noviembre 2026', dias: 30, devengado: valor + 80000, deducciones: 80000 }, ...extra,
+  });
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_guardar_nomina_lote', { p_filas: [fila(2, 'Tania', 900000)] }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_guardar_nomina_lote', { p_filas: [] }), /no trae pagos/);
+  await rechaza(rpc('bpos_guardar_nomina_lote', { p_filas: Array(301).fill(fila(2, 'X', 1)) }), /300/);
+
+  const filas = [fila(2, 'Tania', 900000), fila(3, 'Shaira', 850000), fila(4, ' tania ', 100000), fila(5, 'Caja3', 0), fila(6, 'Pago caja', 5000, { medio: 'caja' })];
+  let r = await rpc('bpos_guardar_nomina_lote', { p_filas: filas });
+  assert.equal(r.registrado, false);
+  assert.equal(r.errores, 3);
+  const err = Object.fromEntries(r.filas.filter((x) => !x.ok).map((x) => [x.fila, x.error]));
+  assert.match(err[4], /Ya está registrado: tania · Noviembre 2026/, 'repetido dentro del mismo archivo');
+  assert.match(err[5], /valor/);
+  assert.match(err[6], /caja debe estar abierta/);
+  assert.equal((await rpc('bpos_gastos', { p_desde: hoy, p_hasta: hoy })).gastos.length, 0, 'revisar no guarda nada');
+
+  // Con errores, registrar tampoco guarda nada
+  r = await rpc('bpos_guardar_nomina_lote', { p_filas: filas, p_registrar: true });
+  assert.equal(r.registrado, false);
+  assert.equal((await rpc('bpos_gastos', { p_desde: hoy, p_hasta: hoy })).gastos.length, 0);
+
+  r = await rpc('bpos_guardar_nomina_lote', { p_filas: filas.slice(0, 2), p_registrar: true });
+  assert.equal(r.registrado, true);
+  assert.equal(r.total, 1750000);
+  const g = await rpc('bpos_gastos', { p_desde: hoy, p_hasta: hoy });
+  assert.equal(g.gastos.length, 2);
+  const tania = g.gastos.find((x) => x.beneficiario === 'Tania');
+  assert.equal(tania.categoria, 'nomina');
+  assert.deepEqual(tania.detalle, { tipo: 'pago', empleado: 'Tania', documento: '1047-00001', periodo: 'Noviembre 2026', dias: 30, devengado: 980000, deducciones: 80000 });
+
+  // Subir el mismo archivo otra vez: todo sale repetido
+  r = await rpc('bpos_guardar_nomina_lote', { p_filas: filas.slice(0, 2), p_registrar: true });
+  assert.equal(r.registrado, false);
+  assert.ok(r.filas.every((x) => /Ya está registrado/.test(x.error)));
+  // Otro tipo (prima) del mismo periodo sí entra
+  r = await rpc('bpos_guardar_nomina_lote', { p_filas: [fila(2, 'Tania', 450000, { detalle: { tipo: 'prestaciones', empleado: 'Tania', periodo: 'Noviembre 2026' } })], p_registrar: true });
+  assert.equal(r.registrado, true);
 });
 
 test('nómina con detalle y resultado del periodo: ventas sin impoconsumo menos compras y gastos', async () => {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg, PedirTexto } from './comun.jsx';
-import { pesos, num, fechaHora, hora, metodoNombre, duracion, minutosDesde } from '../lib/format.js';
+import { pesos, num, fechaHora, hora, metodoNombre, duracion, minutosDesde, CATEGORIAS_GASTO } from '../lib/format.js';
+import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
 
 const DENOMINACIONES = [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50];
 
@@ -72,6 +73,7 @@ export default function Caja() {
               <div className="peq suave">Sigue abierta aunque pase la medianoche: solo se cierra cuando tú la cierres.</div>
             </div>
             <div className="fila">
+              <button className="btn" onClick={() => setModal('gasto')}>Registrar gasto</button>
               <button className="btn" onClick={() => setModal('mov')}>Entrada / salida</button>
               <button className="btn" onClick={() => imprimir({ tipo: 'cierre', datos: res }, { ver: true })}>Cuadre parcial</button>
               <button className="btn cobrar" onClick={() => setModal('cerrar')}>Cerrar caja</button>
@@ -158,6 +160,7 @@ export default function Caja() {
       </section>
 
       {modal === 'mov' && <MovimientoModal onCerrar={() => setModal(null)} onListo={(r) => setRes(r)} />}
+      {modal === 'gasto' && res && <GastoCajaModal efectivo={res.efectivo_esperado} onCerrar={() => setModal(null)} onListo={(r) => setRes(r)} />}
       {modal === 'cerrar' && res && <Arqueo res={res} abiertas={estado.cuentas.length} onCerrar={() => setModal(null)}
         onCerrada={async (r) => { imprimir({ tipo: 'cierre', datos: r }, { ver: true }); await refrescar(); await cargar(); }} />}
       {modal?.tipo === 'ref' && (
@@ -280,6 +283,60 @@ function MovimientoModal({ onCerrar, onListo }) {
       <Seg etiqueta="Tipo" valor={tipo} onCambio={setTipo} opciones={[{ valor: 'salida', texto: 'Salida (pago, compra)' }, { valor: 'entrada', texto: 'Entrada (sencillo, otro)' }]} />
       <Dinero etiqueta="Valor" valor={monto} onCambio={setMonto} />
       <Campo etiqueta="Motivo"><input value={motivo} onChange={(e) => setMotivo(e.target.value)} maxLength={120} placeholder="Ej. Compra de hielo, domicilio, sencillo" /></Campo>
+    </Modal>
+  );
+}
+
+/**
+ * Gasto pagado con el efectivo de la caja (cualquier usuario, cajeros incluidos): sale como salida de caja y
+ * queda en Administración → Gastos. Con foto de la factura se llena solo y se revisa antes de registrar.
+ */
+const CATEGORIAS_CAJA = CATEGORIAS_GASTO.filter((c) => c.valor !== 'nomina');
+function GastoCajaModal({ efectivo, onCerrar, onListo }) {
+  const { llamar, avisar } = usePos();
+  const [f, setF] = useState({ categoria: 'proveedores', descripcion: '', beneficiario: '', valor: '', referencia: '' });
+  const [leida, setLeida] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const set = (k) => (v) => setF((x) => ({ ...x, [k]: v?.target ? v.target.value : v }));
+  const aplicarLeida = (x) => {
+    setLeida(x);
+    setF((v) => ({
+      ...v,
+      categoria: CATEGORIAS_CAJA.some((c) => c.valor === x.categoria_gasto) ? x.categoria_gasto : v.categoria,
+      descripcion: x.descripcion_gasto || x.items[0]?.descripcion || v.descripcion,
+      beneficiario: x.proveedor || v.beneficiario,
+      valor: x.total || v.valor,
+      referencia: x.factura ? `Fact. ${x.factura}` : v.referencia,
+    }));
+  };
+  const valor = Number(f.valor) || 0;
+  const ok = valor > 0 && f.descripcion.trim() && valor <= efectivo;
+  const guardar = async () => {
+    setOcupado(true);
+    try {
+      const r = await llamar('bpos_gasto_caja', { p: { ...f, valor } });
+      onListo(r.resumen); avisar(`Gasto registrado: salieron ${pesos(valor)} de la caja`); onCerrar();
+    } catch { setOcupado(false); }
+  };
+  return (
+    <Modal titulo="Registrar gasto pagado con la caja" onCerrar={onCerrar} pie={<>
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      <button className="btn primario" disabled={!ok || ocupado} onClick={guardar}>Registrar {valor > 0 ? pesos(valor) : ''}</button>
+    </>}>
+      <LeerFactura destino="gasto" onLeida={aplicarLeida} />
+      <AvisoLeida leida={leida} total={valor} />
+      <Campo etiqueta="Categoría">
+        <select value={f.categoria} onChange={set('categoria')}>{CATEGORIAS_CAJA.map((c) => <option key={c.valor} value={c.valor}>{c.texto}</option>)}</select>
+      </Campo>
+      <Campo etiqueta="Qué se pagó"><input value={f.descripcion} onChange={set('descripcion')} maxLength={200} placeholder="Ej. Hielo, limones, domicilio, arreglo de la nevera" /></Campo>
+      <div className="rejilla2">
+        <Campo etiqueta="A quién (opcional)"><input value={f.beneficiario} onChange={set('beneficiario')} maxLength={120} placeholder="Proveedor o persona" /></Campo>
+        <Campo etiqueta="N° de factura o recibo (opcional)"><input value={f.referencia} onChange={set('referencia')} maxLength={80} /></Campo>
+      </div>
+      <Dinero etiqueta="Valor pagado" valor={f.valor} onCambio={set('valor')} grande />
+      <p className="peq suave" style={{ margin: 0, color: valor > efectivo ? 'var(--alerta)' : undefined }}>
+        {valor > efectivo ? `En la caja debería haber ${pesos(efectivo)}: no alcanza.` : `Sale del efectivo de la caja (hay ${pesos(efectivo)}). Queda en el cuadre y en los gastos del negocio.`}
+      </p>
     </Modal>
   );
 }

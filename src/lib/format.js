@@ -55,4 +55,15 @@ export function parseNumero(v) {
 export const metodoNombre = {
   efectivo: 'Efectivo', tarjeta: 'Datáfono', transferencia: 'Transferencia', nequi: 'Nequi', daviplata: 'Daviplata', otro: 'Otro',
 };
+/** Categorías de gastos (Administración → Gastos y Caja → Registrar gasto). */
+export const CATEGORIAS_GASTO = [
+  { valor: 'nomina', texto: 'Nómina' },
+  { valor: 'arriendo', texto: 'Arriendo' },
+  { valor: 'servicios', texto: 'Servicios públicos' },
+  { valor: 'proveedores', texto: 'Proveedores y compras' },
+  { valor: 'mantenimiento', texto: 'Mantenimiento' },
+  { valor: 'impuestos', texto: 'Impuestos' },
+  { valor: 'publicidad', texto: 'Publicidad' },
+  { valor: 'otros', texto: 'Otros gastos' },
+];
 export const areaNombre = { bar: 'Bar', cafeteria: 'Cafetería', canchas: 'Canchas y clases', tienda: 'Pro shop', otros: 'Otros' };

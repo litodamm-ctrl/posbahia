@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg, PedirTexto } from './comun.jsx';
-import { pesos, num, fechaHora, metodoNombre, areaNombre } from '../lib/format.js';
+import { pesos, num, fechaHora, metodoNombre, areaNombre, CATEGORIAS_GASTO } from '../lib/format.js';
 import { escribirCsv, descargar } from '../lib/csv.js';
 import { TIPO_CANCEL } from './Caja.jsx';
 import Reportes from './Reportes.jsx';
@@ -11,16 +11,7 @@ import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
 /* informes para descargar (abren en Excel).                           */
 /* ------------------------------------------------------------------ */
 
-export const CATEGORIAS = [
-  { valor: 'nomina', texto: 'Nómina' },
-  { valor: 'arriendo', texto: 'Arriendo' },
-  { valor: 'servicios', texto: 'Servicios públicos' },
-  { valor: 'proveedores', texto: 'Proveedores y compras' },
-  { valor: 'mantenimiento', texto: 'Mantenimiento' },
-  { valor: 'impuestos', texto: 'Impuestos' },
-  { valor: 'publicidad', texto: 'Publicidad' },
-  { valor: 'otros', texto: 'Otros gastos' },
-];
+const CATEGORIAS = CATEGORIAS_GASTO;
 const CAT = Object.fromEntries(CATEGORIAS.map((c) => [c.valor, c.texto]));
 const MEDIOS = [
   { valor: 'transferencia', texto: 'Transferencia' },
@@ -542,7 +533,7 @@ function TablaGastos({ lista, onModal, nomina = false }) {
 }
 
 function ModalesGasto({ modal, setModal, cargar, llamar, avisar, gastos, nomina }) {
-  if (!modal) return null;
+  if (!modal || modal.tipo === 'excel') return null;
   if (modal.tipo === 'anular') {
     return (
       <PedirTexto titulo={`Anular ${modal.g.categoria === 'nomina' ? 'pago de nómina' : 'gasto'}`} peligro boton="Anular" minimo={5}
@@ -701,7 +692,11 @@ function Nomina({ desde, hasta }) {
         <div className="tarjeta"><span>Seguridad social y prestaciones</span><b>{pesos(activos.filter((g) => ['seguridad_social', 'prestaciones'].includes(g.detalle?.tipo)).reduce((a, g) => a + g.valor, 0))}</b></div>
         <div className="tarjeta"><span>Empleados con pagos</span><b>{porEmpleado.filter((e) => e.devengado > 0).length}</b></div>
       </div>
-      <div className="fila"><button className="btn primario" onClick={() => setModal({ tipo: 'nuevo', g: { categoria: 'nomina' } })}>+ Registrar pago de nómina</button></div>
+      <div className="fila">
+        <button className="btn primario" onClick={() => setModal({ tipo: 'nuevo', g: { categoria: 'nomina' } })}>+ Registrar pago de nómina</button>
+        <button className="btn" onClick={() => setModal({ tipo: 'excel' })}>Cargar nómina desde Excel</button>
+        <a className="btn" href="/plantilla-nomina.xlsx" download="plantilla-nomina-bahia.xlsx">Descargar plantilla</a>
+      </div>
       {porEmpleado.length > 0 && (
         <section className="tarjeta">
           <h3 style={{ marginBottom: 10 }}>Por empleado</h3>
@@ -715,7 +710,131 @@ function Nomina({ desde, hasta }) {
       )}
       <section className="tarjeta"><TablaGastos lista={lista} onModal={setModal} nomina /></section>
       <ModalesGasto modal={modal} setModal={setModal} cargar={cargar} llamar={llamar} avisar={avisar} gastos={d.gastos} nomina />
+      {modal?.tipo === 'excel' && <NominaExcel desde={desde} hasta={hasta} onCerrar={() => setModal(null)} onListo={cargar} />}
     </>
+  );
+}
+
+// Mismo formato que al registrar un pago a mano («1–15 diciembre»), para que los repetidos se reconozcan.
+const periodoSugerido = () => periodosSugeridos()[Number(hoy().slice(8)) <= 15 ? 0 : 1];
+
+/** Nómina desde un Excel o CSV: se revisa fila por fila (también contra lo ya registrado) y se registra todo junto. */
+function NominaExcel({ desde, hasta, onCerrar, onListo }) {
+  const { llamar, avisar } = usePos();
+  const [opc, setOpc] = useState(() => ({ fecha: hoy(), periodo: periodoSugerido(), medio: 'transferencia' }));
+  const [hojas, setHojas] = useState(null);
+  const [nombre, setNombre] = useState('');
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [mods, setMods] = useState(null);
+  const res = useMemo(() => (hojas && mods ? mods.interpretarNomina(hojas, { hoy: hoy(), ...opc }) : null), [hojas, mods, opc]);
+
+  // Revisión en el servidor (repetidos, caja cerrada…) cada vez que cambia lo leído.
+  useEffect(() => {
+    setRevision(null);
+    if (!res?.pagos) return undefined;
+    const validos = res.pagos.filter((p) => !p.error);
+    if (!validos.length) return undefined;
+    let vivo = true;
+    const t = setTimeout(() => {
+      llamar('bpos_guardar_nomina_lote', { p_filas: mods.paraRegistrar(validos), p_registrar: false }, { silencioso: true })
+        .then((r) => { if (vivo) setRevision(Object.fromEntries(r.filas.map((f) => [f.fila, f]))); })
+        .catch((e) => { if (vivo) setError(e.message); });
+    }, 250);
+    return () => { vivo = false; clearTimeout(t); };
+  }, [res, mods, llamar]);
+
+  const leer = async (file) => {
+    setError(''); setHojas(null); setRevision(null);
+    if (!file) return;
+    try {
+      const [h, n] = await Promise.all([import('../lib/hoja.js'), import('../lib/nomina.js')]);
+      setMods({ ...n });
+      setNombre(file.name);
+      setHojas(await h.leerHoja(file));
+    } catch (e) { setError(e.message); }
+  };
+  const pagos = res?.pagos || [];
+  const errorDe = (p) => p.error || (revision?.[p.fila] && !revision[p.fila].ok ? revision[p.fila].error : null);
+  const buenos = pagos.filter((p) => !errorDe(p));
+  const malos = pagos.length - buenos.length;
+  const listo = revision && buenos.length > 0 && buenos.every((p) => revision[p.fila]?.ok);
+  const total = buenos.reduce((a, p) => a + p.valor, 0);
+  const registrar = async () => {
+    setOcupado(true);
+    try {
+      const r = await llamar('bpos_guardar_nomina_lote', { p_filas: mods.paraRegistrar(buenos), p_registrar: true });
+      if (!r.registrado) {
+        setRevision(Object.fromEntries(r.filas.map((f) => [f.fila, f])));
+        avisar('Algo cambió: revisa las filas marcadas.', 'error');
+        setOcupado(false);
+        return;
+      }
+      const fuera = buenos.filter((p) => p.fecha < desde || p.fecha > hasta).length;
+      avisar(`Nómina registrada: ${r.pagos} pago${r.pagos === 1 ? '' : 's'} por ${pesos(r.total)}${fuera ? `. ${fuera} con fecha de pago fuera de las fechas que estás viendo` : ''}`);
+      await onListo(); onCerrar();
+    } catch { setOcupado(false); }
+  };
+  const set = (k) => (e) => setOpc((o) => ({ ...o, [k]: e.target.value }));
+
+  return (
+    <Modal titulo="Cargar nómina desde Excel" ancho onCerrar={onCerrar} pie={<>
+      <button className="btn" onClick={onCerrar}>Cancelar</button>
+      {buenos.length > 0 && (
+        <button className="btn primario" disabled={!listo || ocupado} onClick={registrar}>
+          {malos > 0 ? `Registrar solo las ${buenos.length} correctas` : `Registrar ${buenos.length} pago${buenos.length === 1 ? '' : 's'}`} · {pesos(total)}
+        </button>
+      )}
+    </>}>
+      <p className="peq suave" style={{ marginTop: 0 }}>
+        Sube tu archivo de Excel (.xlsx) o CSV con una fila por pago. Se reconocen columnas como Empleado o Nombre, Cédula, Cargo,
+        Periodo, Tipo, Días, Devengado o Salario, Deducciones y Neto a pagar. ¿Dudas? <a href="/plantilla-nomina.xlsx" download="plantilla-nomina-bahia.xlsx">Descarga la plantilla</a>.
+      </p>
+      <div className="rejilla2">
+        <Campo etiqueta="Periodo (si el archivo no lo trae)"><input value={opc.periodo} onChange={set('periodo')} maxLength={80} /></Campo>
+        <Campo etiqueta="Fecha de pago (si el archivo no la trae)"><input type="date" value={opc.fecha} max={hoy()} onChange={set('fecha')} /></Campo>
+      </div>
+      <Campo etiqueta="Medio de pago (si el archivo no lo trae)">
+        <select value={opc.medio} onChange={set('medio')}>{MEDIOS.map((m) => <option key={m.valor} value={m.valor}>{m.texto}</option>)}</select>
+      </Campo>
+      <label className="btn" style={{ alignSelf: 'flex-start' }}>
+        {hojas ? 'Cambiar archivo' : 'Elegir archivo (.xlsx o .csv)'}
+        <input type="file" hidden accept=".xlsx,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+          onChange={(e) => { leer(e.target.files?.[0]); e.target.value = ''; }} />
+      </label>
+      {error && <div className="aviso-leida" role="alert"><b>{error}</b></div>}
+      {res?.error && <div className="aviso-leida" role="alert"><b>{nombre}:</b> {res.error}</div>}
+      {pagos.length > 0 && (
+        <>
+          <p className="peq" style={{ margin: 0 }}>
+            <b>{nombre}</b>{hojas.length > 1 ? ` · hoja «${res.hoja}»` : ''}: {pagos.length} pago{pagos.length === 1 ? '' : 's'}
+            {malos > 0 ? `, ${malos} con problemas (no se registran)` : ''}. Columnas: {Object.entries(res.columnas).map(([k, v]) => `${mods.COLUMNAS[k]} ← «${v}»`).join(' · ')}
+          </p>
+          {!revision && <p className="peq suave" style={{ margin: 0 }}>Revisando contra lo ya registrado…</p>}
+          <div className="tabla-wrap"><table className="apilar">
+            <thead><tr><th>Fila</th><th>Empleado</th><th>Tipo · periodo</th><th className="n">Devengado</th><th className="n">Deducciones</th><th className="n">Neto</th><th>Fecha · medio</th><th>Estado</th></tr></thead>
+            <tbody>{pagos.map((p) => {
+              const e = errorDe(p);
+              return (
+                <tr key={p.fila} style={e ? { background: '#fdf0ec' } : undefined}>
+                  <td data-l="Fila">{p.fila}</td>
+                  <td data-l="Empleado">{p.empleado || '—'}{p.cargo ? <div className="peq suave">{p.cargo}</div> : null}</td>
+                  <td data-l="Tipo">{mods.TIPOS_NOMINA[p.tipo]}{p.periodo ? <div className="peq suave">{p.periodo}</div> : null}</td>
+                  <td className="n" data-l="Devengado">{p.devengado != null ? pesos(p.devengado) : '—'}</td>
+                  <td className="n" data-l="Deducciones">{p.deducciones != null ? pesos(p.deducciones) : '—'}</td>
+                  <td className="n" data-l="Neto"><b>{p.valor > 0 ? pesos(p.valor) : '—'}</b></td>
+                  <td data-l="Fecha">{p.fecha ? fechaCorta(p.fecha) : '—'}<div className="peq suave">{MEDIO[p.medio]}</div></td>
+                  <td data-l="Estado">{e ? <span style={{ color: 'var(--alerta)' }}>{e}</span>
+                    : revision?.[p.fila]?.ok ? <span>✓ Lista{p.avisos.length ? <div className="peq suave">{p.avisos.join(' ')}</div> : null}</span>
+                    : '…'}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table></div>
+        </>
+      )}
+    </Modal>
   );
 }
 

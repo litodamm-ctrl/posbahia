@@ -2304,6 +2304,7 @@ begin
                      then p->'detalle'->>'tipo' else 'pago' end,
         'empleado', nullif(left(btrim(coalesce(p->'detalle'->>'empleado', '')), 120), ''),
         'cargo', nullif(left(btrim(coalesce(p->'detalle'->>'cargo', '')), 80), ''),
+        'documento', nullif(left(regexp_replace(coalesce(p->'detalle'->>'documento', ''), '[^0-9A-Za-z-]', '', 'g'), 20), ''),
         'periodo', nullif(left(btrim(coalesce(p->'detalle'->>'periodo', '')), 80), ''),
         'dias', nullif(p->'detalle'->>'dias', '')::numeric,
         'devengado', nullif(p->'detalle'->>'devengado', '')::bigint,
@@ -2372,6 +2373,109 @@ begin
    where id = g.id;
   perform public.bpos__aud(v_uid, 'anular_gasto', null, jsonb_build_object('gasto', g.id, 'valor', g.valor, 'motivo', btrim(p_motivo)));
   return public.bpos__gasto_json(g.id);
+end $$;
+
+-- Gasto pagado con el efectivo de la caja, desde la pantalla Caja: lo registra cualquier usuario del POS
+-- (cajeros incluidos). Sale como salida de caja en el turno de quien lo registra y queda en
+-- Administración → Gastos. La nómina solo la registra el administrador; anular sigue siendo del administrador.
+create or replace function public.bpos_gasto_caja(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir();
+  v_caja uuid := public.bpos__turno_abierto();
+  v_cat text := p->>'categoria';
+  v_desc text := left(regexp_replace(btrim(coalesce(p->>'descripcion', '')), '\s+', ' ', 'g'), 200);
+  v_benef text := nullif(left(btrim(coalesce(p->>'beneficiario', '')), 120), '');
+  v_ref text := nullif(left(btrim(coalesce(p->>'referencia', '')), 80), '');
+  v_valor bigint;
+  v_mov uuid;
+  v_id uuid;
+begin
+  if v_caja is null then raise exception 'Abre la caja primero.'; end if;
+  if v_cat is null or v_cat not in ('arriendo', 'servicios', 'proveedores', 'mantenimiento', 'impuestos', 'publicidad', 'otros') then
+    raise exception 'Elige la categoría del gasto.';
+  end if;
+  if v_desc = '' then raise exception 'Escribe qué se pagó.'; end if;
+  begin
+    v_valor := (p->>'valor')::bigint;
+  exception when others then v_valor := null;
+  end;
+  if v_valor is null or v_valor <= 0 then raise exception 'Escribe el valor del gasto.'; end if;
+  perform public.bpos__abrir_turno_cajero(v_uid, v_caja);
+  if v_valor > public.bpos__efectivo_caja(v_caja) then
+    raise exception 'En la caja debería haber %: no alcanza para este gasto.', public.bpos__pesos(public.bpos__efectivo_caja(v_caja));
+  end if;
+  insert into public.bpos_mov_caja (turno_id, tipo, monto, motivo, creado_por)
+  values (v_caja, 'salida', v_valor, left('Gasto · ' || public.bpos__categoria_gasto(v_cat) || ': ' || v_desc, 200), v_uid)
+  returning id into v_mov;
+  insert into public.bpos_gastos (fecha, categoria, descripcion, beneficiario, valor, medio, referencia, mov_caja_id, creado_por)
+  values (public.bpos__jornada(now()), v_cat, v_desc, v_benef, v_valor, 'caja', v_ref, v_mov, v_uid)
+  returning id into v_id;
+  perform public.bpos__aud(v_uid, 'crear_gasto', null,
+    jsonb_build_object('gasto', v_id, 'categoria', v_cat, 'valor', v_valor, 'medio', 'caja', 'desde', 'caja'));
+  return jsonb_build_object('gasto', public.bpos__gasto_json(v_id), 'resumen', public.bpos__turno_resumen(v_caja));
+end $$;
+
+-- Nómina desde un archivo (administrador): cada fila es un pago de nómina (gasto con detalle).
+-- Con p_registrar = false solo revisa: devuelve cada fila con su error, sin guardar nada.
+-- Con p_registrar = true guarda todo o nada: si una fila falla, no se registra ninguna.
+-- No deja registrar dos veces el mismo empleado, periodo y tipo de pago (ni en la base ni en el mismo archivo).
+create or replace function public.bpos_guardar_nomina_lote(p_filas jsonb, p_registrar boolean default false)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_res jsonb := '[]'::jsonb;
+  v_err int := 0;
+  v_total bigint := 0;
+  v_i int := 0;
+  v_fila int;
+  r jsonb;
+  g jsonb;
+  v_emp text;
+  v_per text;
+  v_tipo text;
+begin
+  if jsonb_typeof(p_filas) is distinct from 'array' or jsonb_array_length(p_filas) = 0 then
+    raise exception 'El archivo no trae pagos.';
+  end if;
+  if jsonb_array_length(p_filas) > 300 then raise exception 'Máximo 300 pagos por archivo.'; end if;
+  begin
+    for r in select value from jsonb_array_elements(p_filas) loop
+      v_i := v_i + 1;
+      v_fila := case when (r->>'fila') ~ '^\d{1,6}$' then (r->>'fila')::int else v_i end;
+      v_emp := lower(regexp_replace(btrim(coalesce(r->'detalle'->>'empleado', '')), '\s+', ' ', 'g'));
+      v_per := lower(regexp_replace(btrim(coalesce(r->'detalle'->>'periodo', '')), '\s+', ' ', 'g'));
+      v_tipo := coalesce(nullif(r->'detalle'->>'tipo', ''), 'pago');
+      begin
+        if jsonb_typeof(r) <> 'object' then raise exception 'Fila inválida.'; end if;
+        if v_emp <> '' and v_per <> '' and exists (
+             select 1 from public.bpos_gastos x
+              where not x.anulado and x.categoria = 'nomina'
+                and lower(regexp_replace(btrim(coalesce(x.detalle->>'empleado', '')), '\s+', ' ', 'g')) = v_emp
+                and lower(regexp_replace(btrim(coalesce(x.detalle->>'periodo', '')), '\s+', ' ', 'g')) = v_per
+                and coalesce(x.detalle->>'tipo', 'pago') = v_tipo) then
+          raise exception 'Ya está registrado: % · %.', btrim(r->'detalle'->>'empleado'), btrim(r->'detalle'->>'periodo');
+        end if;
+        g := public.bpos_guardar_gasto(jsonb_build_object(
+               'fecha', r->>'fecha', 'categoria', 'nomina', 'descripcion', r->>'descripcion', 'beneficiario', r->>'beneficiario',
+               'valor', r->>'valor', 'medio', r->>'medio', 'referencia', r->>'referencia', 'detalle', coalesce(r->'detalle', '{}'::jsonb)));
+        v_total := v_total + (g->>'valor')::bigint;
+        v_res := v_res || jsonb_build_array(jsonb_build_object('fila', v_fila, 'ok', true));
+      exception when others then
+        v_err := v_err + 1;
+        v_res := v_res || jsonb_build_array(jsonb_build_object('fila', v_fila, 'ok', false, 'error', sqlerrm));
+      end;
+    end loop;
+    if not coalesce(p_registrar, false) or v_err > 0 then
+      raise exception using message = 'bpos:solo_revision';
+    end if;
+  exception when others then
+    if sqlerrm <> 'bpos:solo_revision' then raise; end if;
+    -- Todo lo de arriba se deshizo: solo se devuelve la revisión.
+    return jsonb_build_object('registrado', false, 'filas', v_res, 'errores', v_err, 'total', v_total, 'pagos', v_i);
+  end;
+  perform public.bpos__aud(v_uid, 'nomina_lote', null, jsonb_build_object('pagos', v_i, 'total', v_total));
+  return jsonb_build_object('registrado', true, 'filas', v_res, 'errores', 0, 'total', v_total, 'pagos', v_i);
 end $$;
 
 -- Gastos de un rango de fechas, total por categoría y ventas del mismo rango (para ver ventas menos gastos).

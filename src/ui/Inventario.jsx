@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { usePos, Modal, Dinero, Campo, Seg } from './comun.jsx';
 import { pesos, num, fechaHora, parseNumero, areaNombre } from '../lib/format.js';
-import { leerCsv, mapearEncabezados, escribirCsv, descargar } from '../lib/csv.js';
+import { mapearEncabezados, escribirCsv, descargar } from '../lib/csv.js';
 
 const IMPUESTOS = [
   { valor: 'INC|8', texto: 'INC 8 %' },
@@ -47,7 +47,7 @@ export default function Inventario() {
         </div>
         <div className="fila">
           <button className="btn" onClick={exportar}>Exportar CSV</button>
-          {esAdmin && <button className="btn" onClick={() => setModal({ tipo: 'importar' })}>Importar desde Siigo / CSV</button>}
+          {esAdmin && <button className="btn" onClick={() => setModal({ tipo: 'importar' })}>Importar desde Siigo (Excel o CSV)</button>}
           {esAdmin && <button className="btn primario" onClick={() => setModal({ tipo: 'producto', p: null })}>+ Producto</button>}
         </div>
       </div>
@@ -225,9 +225,15 @@ function Importar({ onCerrar }) {
   const leer = async (file) => {
     setError(''); setFilas(null);
     if (!file) return;
-    if (/\.xlsx?$/i.test(file.name)) { setError('Guarda el Excel como «CSV UTF-8» y vuelve a subirlo.'); return; }
-    const t = await file.text();
-    const tabla = leerCsv(t);
+    // Excel (.xlsx) o CSV. Los listados de Siigo traen filas de título antes de los encabezados.
+    const { leerHoja } = await import('../lib/hoja.js');
+    const hojas = await leerHoja(file);
+    let tabla = null;
+    for (const h of hojas) {
+      const i = h.filas.slice(0, 15).findIndex((f) => mapearEncabezados(f.map(String)).nombre != null);
+      if (i >= 0) { tabla = h.filas.slice(i).map((f) => f.map((c) => String(c))); break; }
+    }
+    if (!tabla) tabla = (hojas[0]?.filas || []).map((f) => f.map((c) => String(c)));
     if (tabla.length < 2) { setError('El archivo no tiene filas.'); return; }
     const mapa = mapearEncabezados(tabla[0]);
     if (mapa.nombre == null) { setError('No encontré la columna del nombre del producto (nombre, producto o descripción).'); return; }
@@ -236,7 +242,8 @@ function Importar({ onCerrar }) {
       const pctTxt = v('impuesto_pct');
       let imp = v('impuesto').toUpperCase();
       imp = /INC|CONSUMO/.test(imp) ? 'INC' : /IVA/.test(imp) ? 'IVA' : /EXC|EXE|NING|NO /.test(imp) ? 'EXENTO' : '';
-      const pct = pctTxt ? parseNumero(pctTxt) : NaN;
+      const pct0 = pctTxt ? parseNumero(pctTxt) : NaN;
+      const pct = pct0 > 0 && pct0 < 1 ? Math.round(pct0 * 10000) / 100 : pct0; // 0,08 en Excel = 8 %
       if (!imp && !Number.isNaN(pct)) imp = pct === 8 ? 'INC' : pct === 0 ? 'EXENTO' : 'IVA';
       // Solo impoconsumo: lo que venga con IVA entra como INC 8 %.
       const comoInc = soloInc && imp === 'IVA';
@@ -269,8 +276,8 @@ function Importar({ onCerrar }) {
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       <button className="btn primario" disabled={!filas?.salida.length || ocupado} onClick={importar}>Importar {filas?.salida.length || ''} productos</button>
     </>}>
-      <p style={{ margin: 0 }}>Sube el listado de productos exportado de Siigo (o cualquier CSV). Reconozco columnas como <b>código</b>, <b>nombre</b>, <b>categoría/grupo</b>, <b>precio</b>, <b>impuesto</b>, <b>%</b> y <b>existencias</b>. Si el código ya existe, se actualiza; si traes existencias, quedan como conteo.</p>
-      <input type="file" accept=".csv,text/csv,.txt" onChange={(e) => leer(e.target.files?.[0]).catch((er) => setError(er.message))} />
+      <p style={{ margin: 0 }}>Sube el listado de productos exportado de Siigo, en Excel (.xlsx) o CSV. Reconozco columnas como <b>código</b>, <b>nombre</b>, <b>categoría/grupo</b>, <b>precio</b>, <b>impuesto</b>, <b>%</b> y <b>existencias</b>. Si el código ya existe, se actualiza; si traes existencias, quedan como conteo.</p>
+      <input type="file" accept=".xlsx,.csv,text/csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(e) => leer(e.target.files?.[0]).catch((er) => setError(er.message))} />
       <label className="check"><input type="checkbox" checked={deSiigo} onChange={(e) => setDeSiigo(e.target.checked)} /> Los códigos del archivo son los de Siigo (para la factura electrónica)</label>
       {error && <div className="alerta-txt">{error}</div>}
       {filas && (

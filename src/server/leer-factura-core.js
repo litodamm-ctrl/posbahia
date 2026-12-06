@@ -120,7 +120,7 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 const sinSesion = { persistSession: false, autoRefreshToken: false };
 
 /**
- * POST { archivos: [{ tipo, datos (base64) }] }. Solo administradores.
+ * POST { destino: 'compra' | 'gasto', archivos: [{ tipo, datos (base64) }] }. Compras: administradores; gastos: cualquier usuario del POS.
  * Responde con una corriente (espacios mientras Claude lee, luego el JSON) para no pasar el límite de 10 s.
  */
 export function crearHandlerLeerFactura({ env, createClient, fetchImpl = fetch }) {
@@ -135,11 +135,14 @@ export function crearHandlerLeerFactura({ env, createClient, fetchImpl = fetch }
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') || '')?.[1] || '';
     if (!token) return json(401, { error: 'Vuelve a ingresar al POS.' });
     const comoQuienLlama = createClient(url, publica, { global: { headers: { Authorization: `Bearer ${token}` } }, auth: sinSesion });
-    const { data: estado, error: errSesion } = await comoQuienLlama.rpc('bpos_estado');
-    if (errSesion || estado?.yo?.rol !== 'admin') return json(403, { error: 'Solo un administrador registra compras y gastos.' });
-
     let body;
     try { body = await req.json(); } catch { return json(400, { error: 'Solicitud inválida.' }); }
+    // Compras: solo administradores. Gastos: también los cajeros (los pagan con el efectivo de la caja).
+    const destino = body?.destino === 'gasto' ? 'gasto' : 'compra';
+    const { data: estado, error: errSesion } = await comoQuienLlama.rpc('bpos_estado');
+    const rol = errSesion ? null : estado?.yo?.rol;
+    if (!rol) return json(401, { error: 'Vuelve a ingresar al POS.' });
+    if (destino === 'compra' && rol !== 'admin') return json(403, { error: 'Solo un administrador registra compras.' });
     const archivos = Array.isArray(body?.archivos) ? body.archivos : [];
     if (!archivos.length) return json(400, { error: 'Toma o sube la foto de la factura.' });
     if (archivos.length > MAX_ARCHIVOS) return json(400, { error: `Máximo ${MAX_ARCHIVOS} fotos por factura.` });

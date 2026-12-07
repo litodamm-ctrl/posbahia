@@ -102,13 +102,13 @@ function Resumen({ desde, hasta, irA }) {
   return (
     <>
       <div className="kpis seis">
-        <div className="tarjeta"><span>Ventas</span><b>{pesos(r.ventas)}</b><span className="peq">{r.siigo?.facturas
+        <div className="tarjeta"><span>Ventas con impuestos</span><b>{pesos(r.ventas)}</b><span className="peq">{r.siigo?.facturas
           ? `${r.cuentas} cuentas + ${r.siigo.facturas} facturas de Siigo POS (${pesos(r.siigo.ventas)})`
           : `${r.cuentas} cuentas`} · con impoconsumo, sin propinas</span></div>
         {hayIva
           ? <div className="tarjeta"><span>Impuestos incluidos</span><b>{pesos(r.impuestos)}</b><span className="peq">INC {pesos(r.impoconsumo)} · IVA {pesos(r.impuestos - r.impoconsumo)} · se declaran a la DIAN</span></div>
           : <div className="tarjeta"><span>Impoconsumo (INC)</span><b>{pesos(r.impoconsumo)}</b><span className="peq">incluido en los precios · se declara a la DIAN</span></div>}
-        <div className="tarjeta"><span>Ventas sin impuestos</span><b>{pesos(r.ventas_sin_impuestos)}</b></div>
+        <div className="tarjeta"><span>Ventas sin impuestos</span><b>{pesos(r.ventas_sin_impuestos)}</b><span className="peq">{r.siigo?.facturas ? 'se compara con «Ventas» de Siigo Nube' : 'lo que queda para el negocio'}</span></div>
         <div className="tarjeta"><span>Compras</span><b>{pesos(r.compras)}</b>{r.inversiones > 0 && <span className="peq">+ {pesos(r.inversiones)} en inversiones (no restan)</span>}<button className="btn chico fantasma" onClick={() => irA('compras')}>Ver compras</button></div>
         <div className="tarjeta"><span>Gastos</span><b>{pesos(r.gastos)}</b><span className="peq">nómina {pesos(r.gastos_por_categoria.nomina || 0)}</span></div>
         <div className="tarjeta"><span>Resultado</span><b className={r.resultado < 0 ? 'alerta-txt' : 'ok-txt'}>{pesos(r.resultado)}</b><span className="peq">ventas sin impuestos − compras − gastos</span></div>
@@ -1009,8 +1009,8 @@ function Informes({ desde, hasta }) {
             ...r.por_mes.flatMap((m) => lineas(m, m.desde.slice(0, 7)))] : [],
           cols: [{ titulo: 'periodo', valor: 'mes' }, { titulo: 'concepto', valor: 'concepto' }, { titulo: 'valor', valor: 'valor' }],
           kpis: [
-            { t: 'Ventas', v: pesos(r.ventas), nota: r.siigo?.facturas ? `incluye ${num(r.siigo.facturas)} facturas de Siigo` : `${num(r.cuentas)} cuentas` },
-            { t: 'Ventas sin impuestos', v: pesos(r.ventas_sin_impuestos), nota: `impuestos ${pesos(r.impuestos)}` },
+            { t: 'Ventas con impuestos', v: pesos(r.ventas), nota: r.siigo?.facturas ? `incluye ${num(r.siigo.facturas)} facturas de Siigo` : `${num(r.cuentas)} cuentas` },
+            { t: 'Ventas sin impuestos', v: pesos(r.ventas_sin_impuestos), nota: r.siigo?.facturas ? '= «Ventas» de Siigo Nube' : `impuestos ${pesos(r.impuestos)}` },
             { t: 'Compras', v: pesos(r.compras), nota: r.inversiones ? `+ ${pesos(r.inversiones)} en inversiones` : '' }, { t: 'Gastos', v: pesos(r.gastos) },
             { t: 'Resultado', v: pesos(r.resultado), mal: r.resultado < 0 },
           ],

@@ -2876,8 +2876,8 @@ begin
     into v_sg
     from public.bpos_siigo_ventas s
     left join public.bpos_siigo_contable c on c.comprobante = s.comprobante
-   where s.fecha >= p_desde::timestamp at time zone 'America/Bogota'
-     and s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota';
+   -- El día es el de la contabilidad de Siigo (una venta de las 00:00 queda en el día anterior, como en Siigo Nube).
+   where coalesce(c.fecha, (s.fecha at time zone 'America/Bogota')::date) between p_desde and p_hasta;
   v_sg_ventas := v_sg.total - v_sg.propinas;
   v_sg_imp := v_sg.inc + v_sg.iva;
   -- Las inversiones (activos) no son costo del periodo: se muestran aparte y no restan en el resultado.
@@ -3505,13 +3505,14 @@ declare
   v_res jsonb;
 begin
   with v as (
-    select s.*, (s.fecha at time zone 'America/Bogota')::date as dia, c.comprobante is not null as con_contable,
-           coalesce(c.inc, 0) as inc, coalesce(c.iva, 0) as iva, coalesce(c.propina, 0) as propina,
-           coalesce(c.base_productos, 0) as base_productos, coalesce(c.base_servicios, 0) as base_servicios
-      from public.bpos_siigo_ventas s
-      left join public.bpos_siigo_contable c on c.comprobante = s.comprobante
-     where (p_desde is null or s.fecha >= p_desde::timestamp at time zone 'America/Bogota')
-       and (p_hasta is null or s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota')
+    -- El día es el de la contabilidad de Siigo cuando la hay (así cuadra con Siigo Nube); si no, el de Siigo POS.
+    select * from (
+      select s.*, coalesce(c.fecha, (s.fecha at time zone 'America/Bogota')::date) as dia, c.comprobante is not null as con_contable,
+             coalesce(c.inc, 0) as inc, coalesce(c.iva, 0) as iva, coalesce(c.propina, 0) as propina,
+             coalesce(c.base_productos, 0) as base_productos, coalesce(c.base_servicios, 0) as base_servicios
+        from public.bpos_siigo_ventas s
+        left join public.bpos_siigo_contable c on c.comprobante = s.comprobante) x
+     where (p_desde is null or x.dia >= p_desde) and (p_hasta is null or x.dia <= p_hasta)
   ), tv as (
     select turno, jsonb_agg(vendedor order by n desc, vendedor) as vendedores
       from (select turno, coalesce(vendedor, 'Sin vendedor') as vendedor, count(*) as n from v group by 1, 2) x
@@ -3526,13 +3527,15 @@ begin
     'con_contable', count(*) filter (where v.con_contable), 'inc', coalesce(sum(v.inc), 0), 'iva', coalesce(sum(v.iva), 0),
     'propinas', coalesce(sum(v.propina), 0), 'base_productos', coalesce(sum(v.base_productos), 0),
     'base_servicios', coalesce(sum(v.base_servicios), 0),
+    'sin_impuestos', coalesce(sum(v.total - v.propina - v.inc - v.iva) filter (where v.con_contable), 0),
     'por_tipo', (select coalesce(jsonb_agg(to_jsonb(x) order by x.facturas desc), '[]'::jsonb)
                    from (select tipo, estado, count(*) as facturas, sum(total) as total from v group by 1, 2) x),
     'por_mes', (select coalesce(jsonb_agg(to_jsonb(x) order by x.mes), '[]'::jsonb)
                   from (select date_trunc('month', dia)::date as mes, count(*) as facturas, sum(total) as total,
                                sum(efectivo) as efectivo, sum(tarjetas) as tarjetas, sum(pagos_linea) as pagos_linea,
                                sum(otros) as otros, sum(credito) as credito, count(distinct turno) as turnos,
-                               sum(inc + iva) as impuestos, sum(propina) as propinas
+                               sum(inc + iva) as impuestos, sum(propina) as propinas,
+                               sum(total - propina - inc - iva) filter (where con_contable) as sin_impuestos
                           from v group by 1) x),
     'por_dia', (select coalesce(jsonb_agg(to_jsonb(x) order by x.dia desc), '[]'::jsonb)
                   from (select dia, count(*) as facturas, sum(total) as total, sum(efectivo) as efectivo,

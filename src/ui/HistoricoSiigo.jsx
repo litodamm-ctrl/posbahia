@@ -141,8 +141,8 @@ function Resumen({ r, sufijo }) {
         <div className="kpis" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
           <div className="tarjeta"><span>Propinas (dentro del total)</span><b>{pesos(r.propinas)}</b></div>
           <div className="tarjeta"><span>Impuestos</span><b>{pesos(Number(r.inc) + Number(r.iva))}</b><span className="peq">INC {pesos(r.inc)}{Number(r.iva) ? ` · IVA ${pesos(r.iva)}` : ''}</span></div>
-          <div className="tarjeta"><span>Ventas sin propina ni impuestos</span><b>{pesos(r.total - r.propinas - r.inc - r.iva)}</b>
-            <span className="peq">productos {pesos(r.base_productos)} · servicios {pesos(r.base_servicios)}</span></div>
+          <div className="tarjeta"><span>Ventas sin propina ni impuestos</span><b>{pesos(r.sin_impuestos)}</b>
+            <span className="peq">es la cifra de «Ventas» de Siigo Nube</span></div>
           {r.con_contable < r.facturas && <div className="tarjeta"><span>Sin datos contables</span><b>{n(r.facturas - r.con_contable)}</b><span className="peq">facturas sin el libro auxiliar</span></div>}
         </div>
       )}
@@ -180,7 +180,12 @@ function Resumen({ r, sufijo }) {
               { titulo: 'mes', valor: (x) => x.mes.slice(0, 7) }, { titulo: 'facturas', valor: 'facturas' }, { titulo: 'turnos', valor: 'turnos' }, ...colsMedios(),
             ]))}>Descargar (Excel)</button>
           </div>
-          <TablaMedios filas={r.por_mes} clave="mes" titulo="Mes" etiqueta={(x) => mes(x.mes)} />
+          <TablaMedios filas={r.por_mes} clave="mes" titulo="Mes" etiqueta={(x) => mes(x.mes)}
+            extra={r.con_contable > 0 ? {
+              cabeza: <th className="n" title="Total sin propinas ni impuestos: la cifra de «Ventas» de Siigo Nube">Sin impuestos ni propina</th>,
+              celda: (f) => <td className="n" data-l="Sin impuestos ni propina">{f.sin_impuestos != null ? pesos(f.sin_impuestos) : <span className="suave">—</span>}</td>,
+            } : undefined} />
+          {r.con_contable > 0 && <p className="peq suave" style={{ marginBottom: 0 }}>«Sin impuestos ni propina» es lo que Siigo Nube muestra como «Ventas» (Inicio → Indicadores). El total trae impuestos y propinas.</p>}
         </section>
       )}
     </>

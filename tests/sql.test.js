@@ -1443,6 +1443,15 @@ test('Siigo Nube: compras y gastos se importan sin mover inventario ni caja, sin
   assert.equal(res.gastos, 1423500 + 6600000);
   assert.equal(res.gastos_por_categoria.nomina, 1423500);
 
+  // Una venta de Siigo POS a las 00:00 del 1 dic con fecha contable 30 nov cuenta en noviembre, como en Siigo Nube
+  const novAntes = (await rpc('bpos_resultado', { p_desde: '2026-11-01', p_hasta: '2026-11-30' })).siigo.ventas;
+  await rpc('bpos_siigo_importar', { p_filas: [{ comprobante: 'FV-4-12751', fecha: '2026-12-01T00:00:00-05:00', otros: 74000, total: 74000 }] });
+  await rpc('bpos_siigo_importar_contable', { p_filas: [{ comprobante: 'FV-4-12751', fecha: '2026-11-30', base_productos: 69778, inc: 4222 }] });
+  const nov = await rpc('bpos_resultado', { p_desde: '2026-11-01', p_hasta: '2026-11-30' });
+  assert.equal(nov.siigo.ventas - novAntes, 74000);
+  assert.equal((await rpc('bpos_siigo_reporte', { p_desde: '2026-11-30', p_hasta: '2026-11-30' })).facturas, 1);
+  assert.equal(Number((await rpc('bpos_siigo_reporte', { p_desde: '2026-11-01', p_hasta: '2026-11-30' })).sin_impuestos), 69778);
+
   // Inversión (la cancha): pagada por aporte de socio, se pasa a diciembre de 2025 y no resta en el Resultado
   const cancha = { ref: 'FC-1-432|901200924', fecha: '2026-05-27', proveedor: 'CESPEDPAR COLOMBIA SAS', proveedor_nit: '901200924', factura: 'FE-732',
     total: 200000000, pagada: false, vence: '2026-05-27', inversion: true, items: [{ descripcion: 'Cancha de Padel', cantidad: 1, costo_unit: 200000000, total: 200000000 }] };
@@ -1482,7 +1491,7 @@ test('Siigo Nube: compras y gastos se importan sin mover inventario ni caja, sin
   assert.deepEqual([v.nuevas, v.actualizadas, v.sin_cambios], [2, 0, 1]);
   const f1 = (await rpc('bpos_siigo_facturas', { p_q: 'FV-4-1' })).filas.find((x) => x.comprobante === 'FV-4-1');
   assert.deepEqual([f1.turno, f1.vendedor], [7, 'Tania']);
-  assert.equal(Number((await rpc('bpos_siigo_reporte', {})).total), 12000 + 13506500 - 50000);
+  assert.equal(Number((await rpc('bpos_siigo_reporte', {})).total), 12000 + 13506500 - 50000 + 74000); // + la venta del 1 dic a las 00:00
 
   // Clientes de Siigo Nube: sin repetir documento (con o sin dígito de verificación) ni teléfono
   await rpc('bpos_guardar_cliente', { p: { nombre: 'Laura', telefono: '3001112233' } });

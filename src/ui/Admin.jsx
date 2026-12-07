@@ -30,6 +30,7 @@ const TIPO_NOMINA = [
   { valor: 'liquidacion', texto: 'Liquidación' },
 ];
 const TIPO_NOM = Object.fromEntries(TIPO_NOMINA.map((t) => [t.valor, t.texto]));
+const MEDIO_SIIGO = { efectivo: 'Efectivo', tarjetas: 'Tarjetas', pagos_linea: 'Pagos en línea', otros: 'Otros', credito: 'Crédito' };
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 
 const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
@@ -101,7 +102,9 @@ function Resumen({ desde, hasta, irA }) {
   return (
     <>
       <div className="kpis seis">
-        <div className="tarjeta"><span>Ventas</span><b>{pesos(r.ventas)}</b><span className="peq">{r.cuentas} cuentas · con impoconsumo, sin propinas</span></div>
+        <div className="tarjeta"><span>Ventas</span><b>{pesos(r.ventas)}</b><span className="peq">{r.siigo?.facturas
+          ? `${r.cuentas} cuentas + ${r.siigo.facturas} facturas de Siigo POS (${pesos(r.siigo.ventas)})`
+          : `${r.cuentas} cuentas`} · con impoconsumo, sin propinas</span></div>
         {hayIva
           ? <div className="tarjeta"><span>Impuestos incluidos</span><b>{pesos(r.impuestos)}</b><span className="peq">INC {pesos(r.impoconsumo)} · IVA {pesos(r.impuestos - r.impoconsumo)} · se declaran a la DIAN</span></div>
           : <div className="tarjeta"><span>Impoconsumo (INC)</span><b>{pesos(r.impoconsumo)}</b><span className="peq">incluido en los precios · se declara a la DIAN</span></div>}
@@ -125,7 +128,8 @@ function Resumen({ desde, hasta, irA }) {
           <h3 style={{ marginBottom: 10 }}>Cobros por medio de pago</h3>
           <table><tbody>
             {Object.entries(r.por_metodo || {}).sort((a, b) => b[1] - a[1]).map(([m, v]) => <tr key={m}><td>{metodoNombre[m] || m}</td><td className="n">{pesos(v)}</td></tr>)}
-            {Object.keys(r.por_metodo || {}).length === 0 && <tr><td className="suave">Sin ventas en el periodo.</td></tr>}
+            {Object.entries(r.siigo?.por_metodo || {}).sort((a, b) => b[1] - a[1]).map(([m, v]) => <tr key={`siigo-${m}`}><td>{MEDIO_SIIGO[m] || m} <span className="suave">· Siigo POS</span></td><td className="n">{pesos(v)}</td></tr>)}
+            {Object.keys(r.por_metodo || {}).length === 0 && !r.siigo?.facturas && <tr><td className="suave">Sin ventas en el periodo.</td></tr>}
             {r.propinas > 0 && <tr><td className="suave">De eso, propinas (para el equipo)</td><td className="n">{pesos(r.propinas)}</td></tr>}
             {r.descuentos > 0 && <tr><td className="suave">Descuentos dados</td><td className="n">{pesos(r.descuentos)}</td></tr>}
           </tbody></table>
@@ -148,6 +152,7 @@ function Resumen({ desde, hasta, irA }) {
           </table></div>
         </section>
       )}
+      {r.siigo?.facturas > 0 && <p className="peq suave" style={{ margin: 0 }}>Las ventas de Siigo POS vienen del Histórico Siigo: Siigo no exporta el impuesto de cada factura, así que se toma impoconsumo de 8 % incluido ({pesos(r.siigo.impoconsumo)}).</p>}
       <p className="peq suave" style={{ margin: 0 }}>Es un resultado de caja para orientarte: las compras cuentan en la fecha de la factura y los gastos en la fecha de pago. Los estados financieros los hace el contador.</p>
     </>
   );

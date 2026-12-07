@@ -1363,4 +1363,17 @@ test('histórico de Siigo: importa las facturas sin duplicar, suma los clientes 
   assert.equal(Number(b.total), 23000);
   assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-5', 'FV-4-4'], 'la más reciente primero, hasta el límite');
   assert.equal(b.filas[0].importado_por, undefined);
+
+  // El resumen del periodo suma las ventas de Siigo (impoconsumo de 8 % incluido)
+  const res = await rpc('bpos_resultado', { p_desde: '2026-01-01', p_hasta: '2026-01-31' });
+  const siigoEnero = Math.round(12000 + 50000.5 + 15000 + 7000 + 1000 + 3000);
+  const inc = Math.round(siigoEnero * 8 / 108);
+  assert.deepEqual([res.siigo.facturas, res.siigo.ventas, res.siigo.impoconsumo], [6, siigoEnero, inc]);
+  assert.equal(res.ventas, siigoEnero);
+  assert.equal(res.impoconsumo, inc);
+  assert.equal(res.ventas_sin_impuestos, siigoEnero - inc);
+  assert.equal(res.resultado, siigoEnero - inc);
+  assert.deepEqual(res.siigo.por_metodo, { efectivo: 26000, tarjetas: 55001, credito: 7000 });
+  const marzo = await rpc('bpos_resultado', { p_desde: '2026-03-01', p_hasta: '2026-03-31' });
+  assert.equal(marzo.siigo.ventas, 9000);
 });

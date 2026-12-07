@@ -2816,21 +2816,40 @@ declare
   v_ventas bigint := (v_rep->>'ventas_netas')::bigint;
   v_compras bigint;
   v_gastos bigint;
+  v_sg record;
+  v_sg_inc bigint;
 begin
   select coalesce(sum((x->>'valor')::bigint), 0), coalesce(sum((x->>'valor')::bigint) filter (where x->>'impuesto' = 'INC'), 0)
     into v_imp, v_inc from jsonb_array_elements(v_rep->'impuestos') x;
+  -- Ventas hechas en Siigo POS antes de la app (Histórico Siigo). Siigo no exporta el impuesto de cada
+  -- factura: como en la app, se toma impoconsumo de 8 % incluido en el precio.
+  select count(*)::int as facturas, round(coalesce(sum(total), 0))::bigint as ventas,
+         round(coalesce(sum(efectivo), 0))::bigint as efectivo, round(coalesce(sum(tarjetas), 0))::bigint as tarjetas,
+         round(coalesce(sum(pagos_linea), 0))::bigint as pagos_linea, round(coalesce(sum(otros), 0))::bigint as otros,
+         round(coalesce(sum(credito), 0))::bigint as credito
+    into v_sg
+    from public.bpos_siigo_ventas
+   where fecha >= p_desde::timestamp at time zone 'America/Bogota'
+     and fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota';
+  v_sg_inc := round(v_sg.ventas * 8 / 108.0);
   select coalesce(sum(total), 0) into v_compras from public.bpos_compras where not anulado and fecha between p_desde and p_hasta;
   select coalesce(sum(valor), 0) into v_gastos from public.bpos_gastos where not anulado and fecha between p_desde and p_hasta;
   return jsonb_build_object(
     'desde', p_desde, 'hasta', p_hasta, 'cuentas', (v_rep->>'cuentas')::int,
-    'ventas', v_ventas, 'impuestos', v_imp, 'impoconsumo', v_inc, 'ventas_sin_impuestos', v_ventas - v_imp,
+    'ventas', v_ventas + v_sg.ventas, 'impuestos', v_imp + v_sg_inc, 'impoconsumo', v_inc + v_sg_inc,
+    'ventas_sin_impuestos', v_ventas - v_imp + v_sg.ventas - v_sg_inc,
+    'siigo', jsonb_build_object('facturas', v_sg.facturas, 'ventas', v_sg.ventas, 'impoconsumo', v_sg_inc,
+                                'por_metodo', jsonb_strip_nulls(jsonb_build_object(
+                                  'efectivo', nullif(v_sg.efectivo, 0), 'tarjetas', nullif(v_sg.tarjetas, 0),
+                                  'pagos_linea', nullif(v_sg.pagos_linea, 0), 'otros', nullif(v_sg.otros, 0),
+                                  'credito', nullif(v_sg.credito, 0)))),
     'propinas', (v_rep->>'propinas')::bigint, 'descuentos', (v_rep->>'descuentos')::bigint,
     'por_metodo', v_rep->'por_metodo',
     'compras', v_compras, 'gastos', v_gastos,
     'gastos_por_categoria', coalesce((select jsonb_object_agg(categoria, v) from (
                               select categoria, sum(valor)::bigint as v from public.bpos_gastos
                                where not anulado and fecha between p_desde and p_hasta group by categoria) x), '{}'::jsonb),
-    'resultado', v_ventas - v_imp - v_compras - v_gastos);
+    'resultado', v_ventas - v_imp + v_sg.ventas - v_sg_inc - v_compras - v_gastos);
 end $$;
 
 create or replace function public.bpos_resultado(p_desde date, p_hasta date)

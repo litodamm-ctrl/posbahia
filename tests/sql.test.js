@@ -1364,16 +1364,114 @@ test('histórico de Siigo: importa las facturas sin duplicar, suma los clientes 
   assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-5', 'FV-4-4'], 'la más reciente primero, hasta el límite');
   assert.equal(b.filas[0].importado_por, undefined);
 
-  // El resumen del periodo suma las ventas de Siigo (impoconsumo de 8 % incluido)
-  const res = await rpc('bpos_resultado', { p_desde: '2026-01-01', p_hasta: '2026-01-31' });
+  // El resumen del periodo suma las ventas de Siigo; sin el libro auxiliar no hay impuestos ni propinas
+  let res = await rpc('bpos_resultado', { p_desde: '2026-01-01', p_hasta: '2026-01-31' });
   const siigoEnero = Math.round(12000 + 50000.5 + 15000 + 7000 + 1000 + 3000);
-  const inc = Math.round(siigoEnero * 8 / 108);
-  assert.deepEqual([res.siigo.facturas, res.siigo.ventas, res.siigo.impoconsumo], [6, siigoEnero, inc]);
+  assert.deepEqual([res.siigo.facturas, res.siigo.ventas, res.siigo.impoconsumo, res.siigo.sin_contable], [6, siigoEnero, 0, 6]);
   assert.equal(res.ventas, siigoEnero);
-  assert.equal(res.impoconsumo, inc);
-  assert.equal(res.ventas_sin_impuestos, siigoEnero - inc);
-  assert.equal(res.resultado, siigoEnero - inc);
+  // Con la contabilidad de Siigo Nube: impuestos reales y la propina sale de las ventas
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_siigo_importar_contable', { p_filas: [{ comprobante: 'FV-4-2', fecha: '2026-01-11' }] }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  const c = await rpc('bpos_siigo_importar_contable', { p_filas: [
+    { comprobante: 'fv-4-2', fecha: '2026-01-11', base_productos: 42593, base_servicios: 0, inc: 3407.5, iva: 0, propina: 4000, descuentos: 0 },
+    { comprobante: 'FV-4-3', fecha: '2026-01-12', base_productos: 0, base_servicios: 15000, inc: 0, iva: 0, propina: 0, descuentos: 0 },
+  ] });
+  assert.equal(c.guardadas, 2);
+  res = await rpc('bpos_resultado', { p_desde: '2026-01-01', p_hasta: '2026-01-31' });
+  assert.deepEqual([res.siigo.ventas, res.siigo.propinas, res.siigo.impoconsumo, res.siigo.sin_contable], [siigoEnero - 4000, 4000, 3408, 4]);
+  assert.equal(res.ventas_sin_impuestos, siigoEnero - 4000 - 3408);
+  assert.equal(res.resultado, siigoEnero - 4000 - 3408);
+  const rc = await rpc('bpos_siigo_reporte', { p_desde: '2026-01-01', p_hasta: '2026-01-31' });
+  assert.deepEqual([rc.con_contable, Number(rc.inc), Number(rc.propinas), Number(rc.base_servicios)], [2, 3407.5, 4000, 15000]);
   assert.deepEqual(res.siigo.por_metodo, { efectivo: 26000, tarjetas: 55001, credito: 7000 });
   const marzo = await rpc('bpos_resultado', { p_desde: '2026-03-01', p_hasta: '2026-03-31' });
   assert.equal(marzo.siigo.ventas, 9000);
+});
+
+test('Siigo Nube: compras y gastos se importan sin mover inventario ni caja, sin duplicar, y las no pagadas quedan por pagar', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const stockAntes = cat.productos.map((p) => [p.id, Number(p.stock)]);
+  const compras = [
+    { ref: 'FC-1-505', fecha: '2026-11-17', proveedor: 'INDUSTRIA NACIONAL DE GASEOSA SAS.', proveedor_nit: '890903858', factura: 'FC6068-505', total: 806148, pagada: true },
+    { ref: 'FC-1-24769', fecha: '2026-02-01', proveedor: 'ARIAS HOYOS FABIO DE JESUS', proveedor_nit: '3494113', factura: 'FC-24769', impuestos: 19000, total: 119000, pagada: false, vence: '2026-02-15',
+      items: [{ descripcion: 'Hielo', cantidad: 10, costo_unit: 10000, total: 100000 }, { descripcion: 'IVA', cantidad: 1, costo_unit: 19000, total: 19000 }] },
+  ];
+  const gastos = [
+    { ref: 'CC-3-12|510506|1047402559', fecha: '2026-02-15', categoria: 'nomina', descripcion: 'Sueldos', beneficiario: 'Tania De La Hoz', valor: 1423500, detalle: { tipo: 'pago', documento: '1047402559' } },
+    { ref: 'FC-1-300|512010', fecha: '2026-03-01', categoria: 'arriendo', descripcion: 'Arrendamiento', beneficiario: 'Inmobiliaria', valor: 6500000 },
+  ];
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_siigo_importar_compras', { p_filas: compras }), /administrador/);
+  await rechaza(rpc('bpos_siigo_importar_gastos', { p_filas: gastos }), /administrador/);
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_siigo_importar_gastos', { p_filas: [{ ...gastos[0], categoria: 'fiesta' }] }), /no tiene fecha, categoría/);
+  await rechaza(rpc('bpos_siigo_importar_compras', { p_filas: [{ ...compras[0], total: 0 }] }), /FC-1-505 no tiene fecha, proveedor o total/);
+
+  let r = await rpc('bpos_siigo_importar_compras', { p_filas: compras });
+  assert.deepEqual([r.nuevas, r.actualizadas, r.sin_cambios, r.por_pagar], [2, 0, 0, 1]);
+  r = await rpc('bpos_siigo_importar_compras', { p_filas: compras });
+  assert.deepEqual([r.nuevas, r.actualizadas, r.sin_cambios], [0, 0, 2]);
+  let g = await rpc('bpos_siigo_importar_gastos', { p_filas: gastos });
+  assert.deepEqual([g.nuevos, g.actualizados, g.sin_cambios], [2, 0, 0]);
+  g = await rpc('bpos_siigo_importar_gastos', { p_filas: [{ ...gastos[1], valor: 6600000 }] });
+  assert.deepEqual([g.nuevos, g.actualizados, g.total_siigo], [0, 1, 2]);
+
+  const d = await rpc('bpos_compras', { p_desde: '2026-01-01', p_hasta: '2026-12-31' });
+  assert.equal(d.compras.length, 2);
+  assert.equal(d.por_pagar.length, 1);
+  assert.equal(d.por_pagar[0].vence, '2026-02-15');
+  assert.equal(d.por_pagar[0].items.length, 2);
+  assert.equal(d.por_pagar[0].impuestos, 19000);
+  assert.equal(d.compras.find((c) => c.siigo_ref === 'FC-1-505').items[0].descripcion, 'Factura FC6068-505');
+  assert.ok(d.proveedores.some((p) => p.nit === '890903858'), 'los proveedores quedan para las compras nuevas');
+  const cat2 = await rpc('bpos_catalogo');
+  assert.deepEqual(cat2.productos.map((p) => [p.id, Number(p.stock)]), stockAntes, 'no mueve el inventario');
+
+  // Pagada en Siigo después: al importar otra vez sale de «Por pagar»
+  r = await rpc('bpos_siigo_importar_compras', { p_filas: [{ ...compras[1], pagada: true }] });
+  assert.equal(r.actualizadas, 1);
+  assert.equal((await rpc('bpos_compras', { p_desde: '2026-01-01', p_hasta: '2026-12-31' })).por_pagar.length, 0);
+
+  const gs = await rpc('bpos_gastos', { p_desde: '2026-01-01', p_hasta: '2026-12-31' });
+  const lista = gs.gastos || gs;
+  assert.ok(lista.every((x) => x.medio === 'otro'), 'no salen de la caja');
+  const res = await rpc('bpos_resultado', { p_desde: '2026-01-01', p_hasta: '2026-12-31' });
+  assert.equal(res.compras, 806148 + 119000);
+  assert.equal(res.gastos, 1423500 + 6600000);
+  assert.equal(res.gastos_por_categoria.nomina, 1423500);
+
+  // Ventas armadas del libro auxiliar: no pisan las del Excel de Siigo POS
+  await rpc('bpos_siigo_importar', { p_filas: [{ comprobante: 'FV-4-1', turno: 7, fecha: '2026-01-11T14:20:00-05:00', vendedor: 'Tania', efectivo: 12000, total: 12000 }] });
+  const v = await rpc('bpos_siigo_importar', { p_filas: [
+    { comprobante: 'FV-4-1', turno: null, fecha: '2026-01-11T12:00:00-05:00', vendedor: null, otros: 12000, total: 12000 },
+    { comprobante: 'FV-1-9', fecha: '2026-04-09T12:00:00-05:00', tipo: 'Factura electrónica (Siigo Nube)', cliente_doc: '890403068', cliente_nombre: 'VEHICULOS DE LA COSTA SAS', credito: 13506500, total: 13506500 },
+    { comprobante: 'NC-3-1', fecha: '2026-05-01T12:00:00-05:00', tipo: 'Nota crédito', efectivo: -50000, total: -50000 },
+  ], p_solo_nuevas: true });
+  assert.deepEqual([v.nuevas, v.actualizadas, v.sin_cambios], [2, 0, 1]);
+  const f1 = (await rpc('bpos_siigo_facturas', { p_q: 'FV-4-1' })).filas.find((x) => x.comprobante === 'FV-4-1');
+  assert.deepEqual([f1.turno, f1.vendedor], [7, 'Tania']);
+  assert.equal(Number((await rpc('bpos_siigo_reporte', {})).total), 12000 + 13506500 - 50000);
+
+  // Clientes de Siigo Nube: sin repetir documento (con o sin dígito de verificación) ni teléfono
+  await rpc('bpos_guardar_cliente', { p: { nombre: 'Laura', telefono: '3001112233' } });
+  const k = await rpc('bpos_siigo_importar_clientes', { p_filas: [
+    { documento: '890403068', nombre: 'VEHICULOS DE LA COSTA SAS', telefono: '3001112233' },
+    { documento: '890403068-1', nombre: 'Repetido' }, { documento: '222222222222', nombre: 'Consumidor Final' },
+    { documento: '43028637', nombre: 'tomas capria', telefono: '3015556677' },
+  ] });
+  // VEHICULOS ya quedó como cliente al importar su factura FV-1-9
+  assert.deepEqual([k.nuevos, k.ya_estaban], [1, 2]);
+  const { clientes } = await rpc('bpos_clientes');
+  const veh = clientes.find((x) => x.documento === '890403068');
+  assert.deepEqual([veh.telefono, veh.origen], [null, 'siigo']);
+  assert.deepEqual([clientes.find((x) => x.documento === '43028637').nombre, clientes.find((x) => x.documento === '43028637').telefono], ['Tomas Capria', '573015556677']);
+
+  // Productos de ejemplo: se desactivan los que nunca se usaron; la cancha por franjas y el precio libre quedan
+  const dz = await rpc('bpos_siigo_desactivar_ejemplo');
+  assert.equal(dz.desactivados, 23);
+  const cat3 = await rpc('bpos_catalogo');
+  assert.deepEqual(cat3.productos.filter((p) => p.activo).map((p) => p.codigo).sort(), ['CAN-001', 'TIE-001', 'VAR-001']);
 });

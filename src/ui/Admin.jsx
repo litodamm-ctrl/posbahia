@@ -152,7 +152,10 @@ function Resumen({ desde, hasta, irA }) {
           </table></div>
         </section>
       )}
-      {r.siigo?.facturas > 0 && <p className="peq suave" style={{ margin: 0 }}>Las ventas de Siigo POS vienen del Histórico Siigo: Siigo no exporta el impuesto de cada factura, así que se toma impoconsumo de 8 % incluido ({pesos(r.siigo.impoconsumo)}).</p>}
+      {r.siigo?.facturas > 0 && <p className="peq suave" style={{ margin: 0 }}>
+        Incluye {r.siigo.facturas} facturas de Siigo (Histórico Siigo), sin sus propinas ({pesos(r.siigo.propinas)}); impuestos de Siigo: INC {pesos(r.siigo.impoconsumo)}{r.siigo.iva ? ` e IVA ${pesos(r.siigo.iva)}` : ''}, del libro auxiliar.
+        {r.siigo.sin_contable > 0 && <b> {r.siigo.sin_contable} de esas facturas no tienen los impuestos: importa el libro auxiliar de Siigo Nube en Histórico Siigo → Importar.</b>}
+      </p>}
       <p className="peq suave" style={{ margin: 0 }}>Es un resultado de caja para orientarte: las compras cuentan en la fecha de la factura y los gastos en la fecha de pago. Los estados financieros los hace el contador.</p>
     </>
   );

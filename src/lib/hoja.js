@@ -3,8 +3,8 @@
 import { unzipSync, strFromU8 } from 'fflate';
 import { leerCsv } from './csv.js';
 
-const MAX_ARCHIVO = 10 * 1024 * 1024;
-const MAX_PARTE = 40 * 1024 * 1024;
+const MAX_ARCHIVO = 30 * 1024 * 1024;
+const MAX_PARTE = 150 * 1024 * 1024;
 
 const ENTIDADES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 const texto = (s) => s
@@ -33,15 +33,16 @@ const ruta = (base, destino) => {
   return partes.join('/');
 };
 
-/** Lee un .xlsx (zip con XML) y devuelve [{ nombre, filas }]. */
-export function leerXlsx(bytes) {
+/** Lee un .xlsx (zip con XML) y devuelve [{ nombre, filas }]. maxFilas: hasta qué fila leer (20.000 por defecto). */
+export function leerXlsx(bytes, { maxFilas = 20000 } = {}) {
   let archivos;
   try {
     archivos = unzipSync(bytes, { filter: (f) => f.originalSize <= MAX_PARTE && /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(f.name) });
   } catch {
     throw new Error('No pude abrir el archivo. Guárdalo de nuevo como Excel (.xlsx) o como CSV.');
   }
-  const leer = (n) => (archivos[n] ? strFromU8(archivos[n]) : null);
+  // Algunos programas (Siigo Nube) escriben las etiquetas con prefijo: <x:row>, <x:c>… Se quitan.
+  const leer = (n) => (archivos[n] ? strFromU8(archivos[n]).replace(/<(\/?)[A-Za-z][\w.-]*:(?=[A-Za-z])/g, '<$1') : null);
   const libro = leer('xl/workbook.xml');
   if (!libro) throw new Error('El archivo no parece un Excel .xlsx. Guárdalo como .xlsx o como CSV.');
   const rels = leer('xl/_rels/workbook.xml.rels') || '';
@@ -60,7 +61,7 @@ export function leerXlsx(bytes) {
       const r = Number(atributo(f[1], 'r'));
       const nf = Number.isInteger(r) && r > 0 ? r - 1 : siguienteFila;
       siguienteFila = nf + 1;
-      if (nf > 20000) break;
+      if (nf > maxFilas) break;
       const celdas = [];
       let siguienteCol = 0;
       for (const c of (f[2] || '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
@@ -89,12 +90,12 @@ export function leerXlsx(bytes) {
 }
 
 /** Lee un archivo del navegador (.xlsx o .csv/.txt) y devuelve [{ nombre, filas }]. */
-export async function leerHoja(file) {
+export async function leerHoja(file, opciones) {
   if (!file) throw new Error('Elige el archivo.');
-  if (file.size > MAX_ARCHIVO) throw new Error('El archivo pesa más de 10 MB.');
+  if (file.size > MAX_ARCHIVO) throw new Error('El archivo pesa más de 30 MB.');
   if (/\.xls$/i.test(file.name)) throw new Error('Ese es el formato viejo de Excel (.xls). En Excel: Archivo → Guardar como → «Libro de Excel (.xlsx)».');
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return leerXlsx(bytes);
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return leerXlsx(bytes, opciones);
   if (bytes[0] === 0xd0 && bytes[1] === 0xcf) throw new Error('Ese es el formato viejo de Excel (.xls). Guárdalo como .xlsx o como CSV.');
   const t = new TextDecoder('utf-8').decode(bytes);
   // Si no es UTF-8 válido (CSV guardado en Windows), se lee como Latin-1.

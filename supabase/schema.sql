@@ -409,6 +409,25 @@ create index if not exists bpos_siigo_ventas_turno on public.bpos_siigo_ventas (
 alter table public.bpos_clientes drop constraint if exists bpos_clientes_origen_check;
 alter table public.bpos_clientes add constraint bpos_clientes_origen_check
   check (origen in ('pos', 'padel_manager', 'reserva', 'siigo'));
+-- v9: contabilidad de Siigo Nube por factura (del libro auxiliar): base de productos y de servicios,
+-- impoconsumo, IVA, propina y descuentos. Con esto el histórico tiene los impuestos reales.
+create table if not exists public.bpos_siigo_contable (
+  comprobante text primary key,
+  fecha date not null,
+  base_productos numeric(14,2) not null default 0,
+  base_servicios numeric(14,2) not null default 0,
+  inc numeric(14,2) not null default 0,
+  iva numeric(14,2) not null default 0,
+  propina numeric(14,2) not null default 0,
+  descuentos numeric(14,2) not null default 0,
+  importado_en timestamptz not null default now()
+);
+-- v9: compras, gastos y nómina traídos de Siigo Nube. Llevan el documento de Siigo (FC-1-505, CC-3-12…)
+-- para que importar otra vez no duplique. No mueven el inventario ni la caja.
+alter table public.bpos_gastos add column if not exists siigo_ref text;
+alter table public.bpos_compras add column if not exists siigo_ref text;
+create unique index if not exists bpos_gastos_siigo_ref on public.bpos_gastos (siigo_ref) where siigo_ref is not null;
+create unique index if not exists bpos_compras_siigo_ref on public.bpos_compras (siigo_ref) where siigo_ref is not null;
 
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
@@ -421,7 +440,7 @@ begin
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
                            'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
                            'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion',
-                           'bpos_siigo_ventas'] loop
+                           'bpos_siigo_ventas','bpos_siigo_contable'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -2817,28 +2836,34 @@ declare
   v_compras bigint;
   v_gastos bigint;
   v_sg record;
-  v_sg_inc bigint;
+  v_sg_ventas bigint;
+  v_sg_imp bigint;
 begin
   select coalesce(sum((x->>'valor')::bigint), 0), coalesce(sum((x->>'valor')::bigint) filter (where x->>'impuesto' = 'INC'), 0)
     into v_imp, v_inc from jsonb_array_elements(v_rep->'impuestos') x;
-  -- Ventas hechas en Siigo POS antes de la app (Histórico Siigo). Siigo no exporta el impuesto de cada
-  -- factura: como en la app, se toma impoconsumo de 8 % incluido en el precio.
-  select count(*)::int as facturas, round(coalesce(sum(total), 0))::bigint as ventas,
-         round(coalesce(sum(efectivo), 0))::bigint as efectivo, round(coalesce(sum(tarjetas), 0))::bigint as tarjetas,
-         round(coalesce(sum(pagos_linea), 0))::bigint as pagos_linea, round(coalesce(sum(otros), 0))::bigint as otros,
-         round(coalesce(sum(credito), 0))::bigint as credito
+  -- Ventas hechas en Siigo antes de la app (Histórico Siigo). El total de Siigo trae la propina; los impuestos
+  -- y la propina de cada factura salen del libro auxiliar de Siigo Nube (bpos_siigo_contable).
+  select count(*)::int as facturas, round(coalesce(sum(s.total), 0))::bigint as total,
+         round(coalesce(sum(c.propina), 0))::bigint as propinas, round(coalesce(sum(c.inc), 0))::bigint as inc,
+         round(coalesce(sum(c.iva), 0))::bigint as iva, count(c.comprobante)::int as con_contable,
+         round(coalesce(sum(s.efectivo), 0))::bigint as efectivo, round(coalesce(sum(s.tarjetas), 0))::bigint as tarjetas,
+         round(coalesce(sum(s.pagos_linea), 0))::bigint as pagos_linea, round(coalesce(sum(s.otros), 0))::bigint as otros,
+         round(coalesce(sum(s.credito), 0))::bigint as credito
     into v_sg
-    from public.bpos_siigo_ventas
-   where fecha >= p_desde::timestamp at time zone 'America/Bogota'
-     and fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota';
-  v_sg_inc := round(v_sg.ventas * 8 / 108.0);
+    from public.bpos_siigo_ventas s
+    left join public.bpos_siigo_contable c on c.comprobante = s.comprobante
+   where s.fecha >= p_desde::timestamp at time zone 'America/Bogota'
+     and s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota';
+  v_sg_ventas := v_sg.total - v_sg.propinas;
+  v_sg_imp := v_sg.inc + v_sg.iva;
   select coalesce(sum(total), 0) into v_compras from public.bpos_compras where not anulado and fecha between p_desde and p_hasta;
   select coalesce(sum(valor), 0) into v_gastos from public.bpos_gastos where not anulado and fecha between p_desde and p_hasta;
   return jsonb_build_object(
     'desde', p_desde, 'hasta', p_hasta, 'cuentas', (v_rep->>'cuentas')::int,
-    'ventas', v_ventas + v_sg.ventas, 'impuestos', v_imp + v_sg_inc, 'impoconsumo', v_inc + v_sg_inc,
-    'ventas_sin_impuestos', v_ventas - v_imp + v_sg.ventas - v_sg_inc,
-    'siigo', jsonb_build_object('facturas', v_sg.facturas, 'ventas', v_sg.ventas, 'impoconsumo', v_sg_inc,
+    'ventas', v_ventas + v_sg_ventas, 'impuestos', v_imp + v_sg_imp, 'impoconsumo', v_inc + v_sg.inc,
+    'ventas_sin_impuestos', v_ventas - v_imp + v_sg_ventas - v_sg_imp,
+    'siigo', jsonb_build_object('facturas', v_sg.facturas, 'ventas', v_sg_ventas, 'impoconsumo', v_sg.inc, 'iva', v_sg.iva,
+                                'propinas', v_sg.propinas, 'sin_contable', v_sg.facturas - v_sg.con_contable,
                                 'por_metodo', jsonb_strip_nulls(jsonb_build_object(
                                   'efectivo', nullif(v_sg.efectivo, 0), 'tarjetas', nullif(v_sg.tarjetas, 0),
                                   'pagos_linea', nullif(v_sg.pagos_linea, 0), 'otros', nullif(v_sg.otros, 0),
@@ -2849,7 +2874,7 @@ begin
     'gastos_por_categoria', coalesce((select jsonb_object_agg(categoria, v) from (
                               select categoria, sum(valor)::bigint as v from public.bpos_gastos
                                where not anulado and fecha between p_desde and p_hasta group by categoria) x), '{}'::jsonb),
-    'resultado', v_ventas - v_imp + v_sg.ventas - v_sg_inc - v_compras - v_gastos);
+    'resultado', v_ventas - v_imp + v_sg_ventas - v_sg_imp - v_compras - v_gastos);
 end $$;
 
 create or replace function public.bpos_resultado(p_desde date, p_hasta date)
@@ -3092,7 +3117,9 @@ end $$;
 --   "caja":"Caja principal","efectivo":0,"tarjetas":0,"pagos_linea":0,"otros":12000,"credito":0,"devoluciones":0,"total":12000}]
 -- Los clientes de las facturas (no el consumidor final) entran a Clientes si su documento no está ya.
 -- ---------------------------------------------------------------------
-create or replace function public.bpos_siigo_importar(p_filas jsonb)
+-- p_solo_nuevas: las ventas armadas desde el libro auxiliar no pisan las del Excel de Siigo POS (que trae turno y vendedor).
+drop function if exists public.bpos_siigo_importar(jsonb);
+create or replace function public.bpos_siigo_importar(p_filas jsonb, p_solo_nuevas boolean default false)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir(true);
@@ -3151,7 +3178,8 @@ begin
            pagos_linea = excluded.pagos_linea, otros = excluded.otros, credito = excluded.credito,
            devoluciones = excluded.devoluciones, total = excluded.total,
            importado_por = excluded.importado_por, importado_en = now()
-     where (v.turno, v.fecha, v.tipo, v.estado, v.cliente_doc, v.cliente_nombre, v.vendedor, v.efectivo, v.tarjetas,
+     where not coalesce(p_solo_nuevas, false)
+       and (v.turno, v.fecha, v.tipo, v.estado, v.cliente_doc, v.cliente_nombre, v.vendedor, v.efectivo, v.tarjetas,
             v.pagos_linea, v.otros, v.credito, v.devoluciones, v.total)
            is distinct from
            (excluded.turno, excluded.fecha, excluded.tipo, excluded.estado, excluded.cliente_doc, excluded.cliente_nombre,
@@ -3192,6 +3220,243 @@ begin
   return v_res;
 end $$;
 
+-- Gastos y nómina de Siigo Nube (administrador). p_filas: [{"ref":"CC-3-12|510506|1047402559","fecha":"2026-02-15",
+--   "categoria":"nomina","descripcion":"Sueldos","beneficiario":"Tania De La Hoz","valor":1423500,
+--   "detalle":{"tipo":"pago","empleado":"…","documento":"…","periodo":"…"}}]
+-- Quedan con medio «otro» (no salen de la caja) y la referencia de Siigo. Otra vez el mismo archivo: no duplica.
+create or replace function public.bpos_siigo_importar_gastos(p_filas jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_malo text;
+  v_nuevos int := 0;
+  v_cambiados int := 0;
+  v_n int;
+  v_res jsonb;
+begin
+  if p_filas is null or jsonb_typeof(p_filas) <> 'array' or jsonb_array_length(p_filas) = 0 then
+    raise exception 'No hay gastos para importar.';
+  end if;
+  if jsonb_array_length(p_filas) > 5000 then raise exception 'Máximo 5.000 gastos por envío.'; end if;
+  select coalesce(nullif(btrim(x.ref), ''), '(sin referencia)') into v_malo
+    from jsonb_to_recordset(p_filas) as x(ref text, fecha text, categoria text, descripcion text, valor numeric)
+   where nullif(btrim(x.ref), '') is null or coalesce(x.fecha, '') !~ '^\d{4}-\d{2}-\d{2}$'
+      or x.categoria is null or x.categoria not in ('nomina', 'arriendo', 'servicios', 'proveedores', 'mantenimiento', 'impuestos', 'publicidad', 'otros')
+      or nullif(btrim(x.descripcion), '') is null or x.valor is null or round(x.valor) <= 0
+   limit 1;
+  if found then raise exception 'El gasto % no tiene fecha, categoría, descripción o valor válidos.', v_malo; end if;
+  select count(distinct btrim(x.ref)) into v_n from jsonb_to_recordset(p_filas) as x(ref text);
+
+  with f as (
+    select distinct on (btrim(x.ref)) left(btrim(x.ref), 120) as ref, x.fecha::date as fecha, x.categoria,
+           left(regexp_replace(btrim(x.descripcion), '\s+', ' ', 'g'), 200) as descripcion,
+           nullif(left(regexp_replace(btrim(coalesce(x.beneficiario, '')), '\s+', ' ', 'g'), 120), '') as beneficiario,
+           round(x.valor)::bigint as valor, case when jsonb_typeof(x.detalle) = 'object' then x.detalle end as detalle
+      from jsonb_to_recordset(p_filas) as x(ref text, fecha text, categoria text, descripcion text, beneficiario text,
+                                           valor numeric, detalle jsonb)
+     order by btrim(x.ref)
+  ), up as (
+    insert into public.bpos_gastos as g (fecha, categoria, descripcion, beneficiario, valor, medio, referencia, detalle,
+                                         creado_por, siigo_ref)
+    select f.fecha, f.categoria, f.descripcion, f.beneficiario, f.valor, 'otro', 'Siigo ' || split_part(f.ref, '|', 1),
+           f.detalle, v_uid, f.ref
+      from f
+    on conflict (siigo_ref) where siigo_ref is not null do update
+       set fecha = excluded.fecha, categoria = excluded.categoria, descripcion = excluded.descripcion,
+           beneficiario = excluded.beneficiario, valor = excluded.valor, detalle = excluded.detalle
+     where (g.fecha, g.categoria, g.descripcion, g.beneficiario, g.valor, g.detalle)
+           is distinct from (excluded.fecha, excluded.categoria, excluded.descripcion, excluded.beneficiario, excluded.valor, excluded.detalle)
+    returning (g.xmax = 0) as nuevo
+  )
+  select count(*) filter (where nuevo), count(*) filter (where not nuevo) into v_nuevos, v_cambiados from up;
+
+  v_res := jsonb_build_object('recibidos', v_n, 'nuevos', v_nuevos, 'actualizados', v_cambiados,
+                              'sin_cambios', v_n - v_nuevos - v_cambiados,
+                              'total_siigo', (select count(*) from public.bpos_gastos where siigo_ref is not null));
+  perform public.bpos__aud(v_uid, 'siigo_importar_gastos', null, v_res);
+  return v_res;
+end $$;
+
+-- Compras de Siigo Nube (administrador). p_filas: [{"ref":"FC-1-505","fecha":"2026-11-17","proveedor":"POSTOBON S.A",
+--   "proveedor_nit":"890903939","factura":"FC6068-505","impuestos":0,"total":806148,"pagada":true,"vence":null,
+--   "items":[{"descripcion":"Gaseosas","cantidad":1,"costo_unit":806148,"total":806148}]}]
+-- Los renglones van sin producto: no suben existencias (el inventario de hoy viene de los saldos de Siigo).
+-- Las no pagadas quedan a crédito, en «Por pagar». Otra vez el mismo archivo: no duplica y actualiza si se pagó.
+create or replace function public.bpos_siigo_importar_compras(p_filas jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_malo text;
+  v_nuevas int := 0;
+  v_cambiadas int := 0;
+  v_n int := 0;
+  v_id uuid;
+  v_ant record;
+  v_items jsonb;
+  v_total bigint;
+  v_imp bigint;
+  v_res jsonb;
+  r record;
+begin
+  if p_filas is null or jsonb_typeof(p_filas) <> 'array' or jsonb_array_length(p_filas) = 0 then
+    raise exception 'No hay compras para importar.';
+  end if;
+  if jsonb_array_length(p_filas) > 2000 then raise exception 'Máximo 2.000 compras por envío.'; end if;
+  select coalesce(nullif(btrim(x.ref), ''), '(sin referencia)') into v_malo
+    from jsonb_to_recordset(p_filas) as x(ref text, fecha text, proveedor text, total numeric, vence text)
+   where nullif(btrim(x.ref), '') is null or coalesce(x.fecha, '') !~ '^\d{4}-\d{2}-\d{2}$'
+      or nullif(btrim(x.proveedor), '') is null or x.total is null or round(x.total) <= 0
+      or (x.vence is not null and x.vence !~ '^\d{4}-\d{2}-\d{2}$')
+   limit 1;
+  if found then raise exception 'La compra % no tiene fecha, proveedor o total válidos.', v_malo; end if;
+
+  for r in
+    select distinct on (btrim(x.ref)) left(btrim(x.ref), 120) as ref, x.fecha::date as fecha,
+           left(regexp_replace(btrim(x.proveedor), '\s+', ' ', 'g'), 150) as proveedor,
+           left(public.bpos__doc(x.proveedor_nit), 30) as nit, nullif(left(btrim(coalesce(x.factura, '')), 60), '') as factura,
+           greatest(round(coalesce(x.impuestos, 0)), 0)::bigint as impuestos, round(x.total)::bigint as total,
+           coalesce(x.pagada, true) as pagada, x.vence::date as vence,
+           case when jsonb_typeof(x.items) = 'array' and jsonb_array_length(x.items) > 0 then x.items end as items
+      from jsonb_to_recordset(p_filas) as x(ref text, fecha text, proveedor text, proveedor_nit text, factura text,
+                                           impuestos numeric, total numeric, pagada boolean, vence text, items jsonb)
+     order by btrim(x.ref)
+  loop
+    v_n := v_n + 1;
+    v_total := r.total;
+    v_imp := least(r.impuestos, v_total);
+    v_items := coalesce(r.items, jsonb_build_array(jsonb_build_object(
+                 'descripcion', 'Factura ' || coalesce(r.factura, r.ref), 'cantidad', 1, 'costo_unit', v_total, 'total', v_total)));
+    select id, fecha, proveedor, proveedor_nit, factura, impuestos, total, pagada, vence into v_ant
+      from public.bpos_compras where siigo_ref = r.ref;
+    if v_ant.id is null then
+      insert into public.bpos_compras (fecha, proveedor, proveedor_nit, factura, subtotal, descuento, impuestos, total, medio,
+                                       pagada, vence, pago_medio, referencia, notas, creado_por, siigo_ref)
+      values (r.fecha, r.proveedor, r.nit, r.factura, v_total - v_imp, 0, v_imp, v_total,
+              case when r.pagada then 'otro' else 'credito' end, r.pagada, case when r.pagada then null else r.vence end,
+              case when r.pagada then 'otro' end, 'Siigo ' || r.ref, 'Importada de Siigo Nube', v_uid, r.ref)
+      returning id into v_id;
+      v_nuevas := v_nuevas + 1;
+    elsif (v_ant.fecha, v_ant.proveedor, v_ant.proveedor_nit, v_ant.factura, v_ant.impuestos, v_ant.total, v_ant.pagada, v_ant.vence)
+          is distinct from (r.fecha, r.proveedor, r.nit, r.factura, v_imp, v_total, r.pagada, case when r.pagada then null else r.vence end) then
+      v_id := v_ant.id;
+      update public.bpos_compras
+         set fecha = r.fecha, proveedor = r.proveedor, proveedor_nit = r.nit, factura = r.factura, subtotal = v_total - v_imp,
+             impuestos = v_imp, total = v_total,
+             medio = case when r.pagada and medio = 'credito' and pago_medio is null then 'otro' else medio end,
+             pagada = r.pagada or pagada, vence = case when r.pagada or pagada then vence else r.vence end,
+             pago_medio = case when r.pagada and not pagada then 'otro' else pago_medio end
+       where id = v_id;
+      delete from public.bpos_compras_items where compra_id = v_id;
+      v_cambiadas := v_cambiadas + 1;
+    else
+      continue;
+    end if;
+    insert into public.bpos_compras_items (compra_id, descripcion, cantidad, empaque, costo_unit, total, orden)
+    select v_id, left(coalesce(nullif(btrim(i->>'descripcion'), ''), 'Compra'), 200),
+           greatest(coalesce((i->>'cantidad')::numeric, 1), 0.0001), 1,
+           greatest(round(coalesce((i->>'costo_unit')::numeric, 0)), 0)::bigint,
+           greatest(round(coalesce((i->>'total')::numeric, 0)), 0)::bigint, o
+      from jsonb_array_elements(v_items) with ordinality as e(i, o);
+  end loop;
+
+  v_res := jsonb_build_object('recibidas', v_n, 'nuevas', v_nuevas, 'actualizadas', v_cambiadas,
+                              'sin_cambios', v_n - v_nuevas - v_cambiadas,
+                              'por_pagar', (select count(*) from public.bpos_compras where siigo_ref is not null and not anulado and not pagada),
+                              'total_siigo', (select count(*) from public.bpos_compras where siigo_ref is not null));
+  perform public.bpos__aud(v_uid, 'siigo_importar_compras', null, v_res);
+  return v_res;
+end $$;
+
+-- Contabilidad por factura (administrador). p_filas: [{"comprobante":"FV-4-12993","fecha":"2026-12-06","base_productos":0,
+--   "base_servicios":11111.11,"inc":0,"iva":0,"propina":888.89,"descuentos":0}]
+create or replace function public.bpos_siigo_importar_contable(p_filas jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_malo text;
+  v_n int;
+  v_res jsonb;
+begin
+  if p_filas is null or jsonb_typeof(p_filas) <> 'array' or jsonb_array_length(p_filas) = 0 then
+    raise exception 'No hay datos contables para importar.';
+  end if;
+  if jsonb_array_length(p_filas) > 5000 then raise exception 'Máximo 5.000 facturas por envío.'; end if;
+  select coalesce(nullif(btrim(x.comprobante), ''), '(sin número)') into v_malo
+    from jsonb_to_recordset(p_filas) as x(comprobante text, fecha text)
+   where nullif(btrim(x.comprobante), '') is null or coalesce(x.fecha, '') !~ '^\d{4}-\d{2}-\d{2}$'
+   limit 1;
+  if found then raise exception 'La factura % no tiene número o fecha válidos.', v_malo; end if;
+  insert into public.bpos_siigo_contable as c (comprobante, fecha, base_productos, base_servicios, inc, iva, propina, descuentos)
+  select distinct on (upper(btrim(x.comprobante))) upper(btrim(x.comprobante)), x.fecha::date,
+         round(coalesce(x.base_productos, 0), 2), round(coalesce(x.base_servicios, 0), 2), round(coalesce(x.inc, 0), 2),
+         round(coalesce(x.iva, 0), 2), round(coalesce(x.propina, 0), 2), round(coalesce(x.descuentos, 0), 2)
+    from jsonb_to_recordset(p_filas) as x(comprobante text, fecha text, base_productos numeric, base_servicios numeric,
+                                         inc numeric, iva numeric, propina numeric, descuentos numeric)
+   order by upper(btrim(x.comprobante))
+  on conflict (comprobante) do update
+     set fecha = excluded.fecha, base_productos = excluded.base_productos, base_servicios = excluded.base_servicios,
+         inc = excluded.inc, iva = excluded.iva, propina = excluded.propina, descuentos = excluded.descuentos, importado_en = now();
+  get diagnostics v_n = row_count;
+  v_res := jsonb_build_object('guardadas', v_n, 'total', (select count(*) from public.bpos_siigo_contable));
+  perform public.bpos__aud(v_uid, 'siigo_importar_contable', null, v_res);
+  return v_res;
+end $$;
+
+-- Clientes de Siigo Nube (administrador). p_filas: [{"documento":"901742346","nombre":"ADOS GRUPO…","telefono":"3001234567"}]
+-- No repite documentos (con o sin dígito de verificación) ni teléfonos que ya tenga otro cliente.
+create or replace function public.bpos_siigo_importar_clientes(p_filas jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_doc text;
+  v_tel text;
+  v_nombre text;
+  v_nuevos int := 0;
+  v_ya int := 0;
+  r record;
+begin
+  if p_filas is null or jsonb_typeof(p_filas) <> 'array' then raise exception 'Formato inválido.'; end if;
+  if jsonb_array_length(p_filas) > 5000 then raise exception 'Máximo 5.000 clientes por envío.'; end if;
+  for r in select * from jsonb_to_recordset(p_filas) as x(documento text, nombre text, telefono text, email text) loop
+    v_doc := left(public.bpos__doc(r.documento), 30);
+    v_nombre := nullif(left(regexp_replace(btrim(coalesce(r.nombre, '')), '\s+', ' ', 'g'), 120), '');
+    continue when v_doc is null or v_doc !~ '^[0-9]{5,15}(-[0-9])?$' or v_doc ~ '^2{6,}$' or v_nombre is null;
+    if exists (select 1 from public.bpos_clientes k where k.documento is not null
+                and split_part(k.documento, '-', 1) = split_part(v_doc, '-', 1)) then
+      v_ya := v_ya + 1;
+      continue;
+    end if;
+    v_tel := public.bpos__tel(r.telefono);
+    if v_tel is not null and exists (select 1 from public.bpos_clientes where telefono = v_tel) then v_tel := null; end if;
+    insert into public.bpos_clientes (nombre, documento, telefono, email, origen, creado_por)
+    values (case when v_nombre = lower(v_nombre) then initcap(v_nombre) else v_nombre end, v_doc, v_tel,
+            nullif(lower(btrim(coalesce(r.email, ''))), ''), 'siigo', v_uid)
+    on conflict do nothing;
+    if found then v_nuevos := v_nuevos + 1; end if;
+  end loop;
+  perform public.bpos__aud(v_uid, 'siigo_importar_clientes', null, jsonb_build_object('nuevos', v_nuevos, 'ya_estaban', v_ya));
+  return jsonb_build_object('nuevos', v_nuevos, 'ya_estaban', v_ya, 'total', (select count(*) from public.bpos_clientes));
+end $$;
+
+-- Al pasar el catálogo real de Siigo, los productos de ejemplo de la app se desactivan (los que nunca se vendieron
+-- ni se compraron). Quedan «Alquiler de cancha» (las canchas por franja), «Otro (precio libre)» y el tubo ODEA.
+create or replace function public.bpos_siigo_desactivar_ejemplo()
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_n int;
+begin
+  update public.bpos_productos p set activo = false, actualizado_en = now()
+   where p.activo and p.codigo in ('BAR-001', 'BAR-002', 'BAR-003', 'BAR-010', 'BAR-011', 'BAR-012', 'BAR-013', 'BAR-014',
+                                   'BAR-020', 'BAR-021', 'BAR-022', 'CAF-001', 'CAF-002', 'CAF-003', 'CAF-010', 'CAF-011',
+                                   'CAF-012', 'CAF-013', 'CAN-010', 'CAN-011', 'CAN-020', 'TIE-002', 'TIE-010')
+     and not exists (select 1 from public.bpos_items i where i.producto_id = p.id)
+     and not exists (select 1 from public.bpos_compras_items i where i.producto_id = p.id);
+  get diagnostics v_n = row_count;
+  perform public.bpos__aud(v_uid, 'siigo_desactivar_ejemplo', null, jsonb_build_object('desactivados', v_n));
+  return jsonb_build_object('desactivados', v_n);
+end $$;
+
 -- Reporte del histórico: totales, por tipo, mes, día, turno y vendedor (fechas de Bogotá; sin fechas = todo).
 -- Los turnos se arman con las facturas: «desde» y «hasta» son la primera y la última venta del turno.
 create or replace function public.bpos_siigo_reporte(p_desde date default null, p_hasta date default null)
@@ -3201,8 +3466,11 @@ declare
   v_res jsonb;
 begin
   with v as (
-    select s.*, (s.fecha at time zone 'America/Bogota')::date as dia
+    select s.*, (s.fecha at time zone 'America/Bogota')::date as dia, c.comprobante is not null as con_contable,
+           coalesce(c.inc, 0) as inc, coalesce(c.iva, 0) as iva, coalesce(c.propina, 0) as propina,
+           coalesce(c.base_productos, 0) as base_productos, coalesce(c.base_servicios, 0) as base_servicios
       from public.bpos_siigo_ventas s
+      left join public.bpos_siigo_contable c on c.comprobante = s.comprobante
      where (p_desde is null or s.fecha >= p_desde::timestamp at time zone 'America/Bogota')
        and (p_hasta is null or s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota')
   ), tv as (
@@ -3216,12 +3484,16 @@ begin
     'pagos_linea', coalesce(sum(v.pagos_linea), 0), 'otros', coalesce(sum(v.otros), 0),
     'credito', coalesce(sum(v.credito), 0), 'devoluciones', coalesce(sum(v.devoluciones), 0),
     'turnos', count(distinct v.turno), 'desde', min(v.fecha), 'hasta', max(v.fecha),
+    'con_contable', count(*) filter (where v.con_contable), 'inc', coalesce(sum(v.inc), 0), 'iva', coalesce(sum(v.iva), 0),
+    'propinas', coalesce(sum(v.propina), 0), 'base_productos', coalesce(sum(v.base_productos), 0),
+    'base_servicios', coalesce(sum(v.base_servicios), 0),
     'por_tipo', (select coalesce(jsonb_agg(to_jsonb(x) order by x.facturas desc), '[]'::jsonb)
                    from (select tipo, estado, count(*) as facturas, sum(total) as total from v group by 1, 2) x),
     'por_mes', (select coalesce(jsonb_agg(to_jsonb(x) order by x.mes), '[]'::jsonb)
                   from (select date_trunc('month', dia)::date as mes, count(*) as facturas, sum(total) as total,
                                sum(efectivo) as efectivo, sum(tarjetas) as tarjetas, sum(pagos_linea) as pagos_linea,
-                               sum(otros) as otros, sum(credito) as credito, count(distinct turno) as turnos
+                               sum(otros) as otros, sum(credito) as credito, count(distinct turno) as turnos,
+                               sum(inc + iva) as impuestos, sum(propina) as propinas
                           from v group by 1) x),
     'por_dia', (select coalesce(jsonb_agg(to_jsonb(x) order by x.dia desc), '[]'::jsonb)
                   from (select dia, count(*) as facturas, sum(total) as total, sum(efectivo) as efectivo,

@@ -71,7 +71,7 @@ export default function HistoricoSiigo() {
   return (
     <div className="incrustado" style={{ display: 'grid', gap: 12 }}>
       <div className="fila entre">
-        <h3>Histórico de Siigo POS</h3>
+        <h3>Histórico Siigo</h3>
         <Seg etiqueta="Vista" valor={vista} onCambio={(v) => { setVista(v); if (v !== 'facturas') setTurno(null); }} opciones={[
           { valor: 'resumen', texto: 'Resumen' }, { valor: 'dias', texto: 'Por día' }, { valor: 'turnos', texto: 'Por turno' },
           { valor: 'facturas', texto: 'Facturas' }, { valor: 'importar', texto: 'Importar' },
@@ -100,7 +100,7 @@ export default function HistoricoSiigo() {
         : !r.hay_datos ? (
           <div className="vacio">
             Todavía no hay facturas de Siigo.{' '}
-            <button className="btn chico" onClick={() => setVista('importar')}>Importar el Excel de Siigo</button>
+            <button className="btn chico" onClick={() => setVista('importar')}>Importar desde Siigo</button>
           </div>
         )
         : preset === 'otro' && !(desde && hasta && desde <= hasta) ? <div className="vacio">Revisa las fechas.</div>
@@ -137,6 +137,15 @@ function Resumen({ r, sufijo }) {
         <div className="tarjeta"><span>Turnos con ventas</span><b>{n(r.turnos)}</b><span className="peq">{r.desde ? `${fecha(r.desde)} – ${fecha(r.hasta)}` : 'sin ventas en el periodo'}</span></div>
         <div className="tarjeta"><span>Venta promedio por turno</span><b>{pesos(r.turnos ? r.total / r.turnos : 0)}</b></div>
       </div>
+      {r.con_contable > 0 && (
+        <div className="kpis" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
+          <div className="tarjeta"><span>Propinas (dentro del total)</span><b>{pesos(r.propinas)}</b></div>
+          <div className="tarjeta"><span>Impuestos</span><b>{pesos(Number(r.inc) + Number(r.iva))}</b><span className="peq">INC {pesos(r.inc)}{Number(r.iva) ? ` · IVA ${pesos(r.iva)}` : ''}</span></div>
+          <div className="tarjeta"><span>Ventas sin propina ni impuestos</span><b>{pesos(r.total - r.propinas - r.inc - r.iva)}</b>
+            <span className="peq">productos {pesos(r.base_productos)} · servicios {pesos(r.base_servicios)}</span></div>
+          {r.con_contable < r.facturas && <div className="tarjeta"><span>Sin datos contables</span><b>{n(r.facturas - r.con_contable)}</b><span className="peq">facturas sin el libro auxiliar</span></div>}
+        </div>
+      )}
       <div className="rejilla2">
         <section className="tarjeta">
           <h3 style={{ marginBottom: 10 }}>Por medio de pago</h3>
@@ -300,6 +309,28 @@ function Facturas({ args, turno, onQuitarTurno, sufijo }) {
   );
 }
 
+const NOMBRE_TIPO = {
+  ventas_pos: 'Ventas de Siigo POS', auxiliar: 'Libro auxiliar (Siigo Nube)', cxp: 'Cuentas por pagar', compras: 'Listado de compras',
+  productos: 'Productos y servicios', saldos: 'Saldos de inventario', terceros: 'Terceros',
+};
+const CATEGORIA_GASTO = { nomina: 'Nómina', arriendo: 'Arriendo', servicios: 'Servicios públicos', mantenimiento: 'Mantenimiento',
+  impuestos: 'Impuestos y trámites', publicidad: 'Publicidad', otros: 'Otros', proveedores: 'Proveedores' };
+
+// Contadores de cada envío que se suman; los demás (totales guardados, por pagar) son del último envío.
+const SUMABLES = ['recibidas', 'recibidos', 'nuevas', 'nuevos', 'actualizadas', 'actualizados', 'sin_cambios', 'clientes_nuevos',
+  'guardadas', 'creados', 'ya_estaban'];
+/** Envía filas en partes y suma los contadores que devuelve el servidor. */
+async function enPartes(llamar, fn, filas, tam, extra, alAvanzar) {
+  const suma = {};
+  let ultimo = {};
+  for (let i = 0; i < filas.length; i += tam) {
+    ultimo = await llamar(fn, { p_filas: filas.slice(i, i + tam), ...extra });
+    for (const k of SUMABLES) if (typeof ultimo[k] === 'number') suma[k] = (suma[k] || 0) + ultimo[k];
+    alAvanzar(Math.min(filas.length, i + tam));
+  }
+  return { ...ultimo, ...suma };
+}
+
 function Importar({ ultima, onListo }) {
   const { llamar, avisar } = usePos();
   const [lecturas, setLecturas] = useState([]);
@@ -308,20 +339,42 @@ function Importar({ ultima, onListo }) {
   const [mods, setMods] = useState(null);
   const [avance, setAvance] = useState(null);
   const [resultado, setResultado] = useState(null);
-  const junto = useMemo(() => (mods && lecturas.length ? mods.juntarArchivos(lecturas.filter((l) => !l.error)) : null), [mods, lecturas]);
+  const [desactivar, setDesactivar] = useState(true);
+  const ventasPos = lecturas.filter((l) => l.tipo === 'ventas_pos' && !l.error);
+  const junto = useMemo(() => (mods && ventasPos.length ? mods.siigo.juntarArchivos(ventasPos) : null), [mods, lecturas]); // eslint-disable-line react-hooks/exhaustive-deps
+  const nube = useMemo(() => {
+    const ls = lecturas.filter((l) => l.rep && !l.error);
+    return mods && ls.length ? mods.nube.planNube(ls) : null;
+  }, [mods, lecturas]);
   const malos = lecturas.filter((l) => l.error || l.errores?.length);
+  const c = nube?.contable;
+  const ventasNube = useMemo(() => {
+    if (!c) return [];
+    const yaPos = new Set(junto?.filas.map((f) => f.comprobante) || []);
+    return c.ventas.filter((v) => !yaPos.has(v.comprobante));
+  }, [c, junto]);
+  const hayAlgo = (junto?.filas.length || 0) + (c ? c.ventas.length + c.compras.length + c.gastos.length : 0)
+    + (nube?.productos.length || 0) + (nube?.clientes.length || 0) > 0;
 
   const leer = async (files) => {
     setError(''); setResultado(null);
     if (!files?.length) return;
     setLeyendo(true);
     try {
-      const [h, s] = await Promise.all([import('../lib/hoja.js'), import('../lib/siigo.js')]);
-      setMods(s);
+      const [h, siigo, nubeMod] = await Promise.all([import('../lib/hoja.js'), import('../lib/siigo.js'), import('../lib/siigoNube.js')]);
+      setMods({ siigo, nube: nubeMod });
       const nuevas = [];
       for (const file of files) {
         try {
-          nuevas.push({ archivo: file.name, ...s.interpretarVentasSiigo(await h.leerHoja(file)) });
+          const hojas = await h.leerHoja(file, { maxFilas: 300000 });
+          const rep = nubeMod.detectarReporte(hojas);
+          if (!rep || rep.tipo === 'ventas_pos') {
+            const v = siigo.interpretarVentasSiigo(hojas);
+            if (v.error && !rep) throw new Error('No reconozco este archivo. Sube los reportes de Siigo tal como se descargan (lista arriba).');
+            nuevas.push({ archivo: file.name, tipo: 'ventas_pos', ...v });
+          } else {
+            nuevas.push({ archivo: file.name, tipo: rep.tipo, rep, filasLeidas: rep.hoja.filas.length - rep.fila - 1 });
+          }
         } catch (e) { nuevas.push({ archivo: file.name, error: e.message }); }
       }
       setLecturas((v) => [...v.filter((x) => !nuevas.some((y) => y.archivo === x.archivo)), ...nuevas]);
@@ -329,36 +382,58 @@ function Importar({ ultima, onListo }) {
   };
 
   const importar = async () => {
-    const filas = junto.filas;
-    const suma = { nuevas: 0, actualizadas: 0, sin_cambios: 0, clientes_nuevos: 0 };
-    let ultimo = null;
-    setAvance(0); setResultado(null);
+    const res = {};
+    setResultado(null); setError('');
+    const paso = (texto, total) => (hechas) => setAvance({ texto, hechas, total });
     try {
-      for (let i = 0; i < filas.length; i += POR_ENVIO) {
-        ultimo = await llamar('bpos_siigo_importar', { p_filas: filas.slice(i, i + POR_ENVIO) });
-        for (const k of Object.keys(suma)) suma[k] += ultimo[k] || 0;
-        setAvance(Math.min(filas.length, i + POR_ENVIO));
+      if (junto?.filas.length) {
+        res.ventas = await enPartes(llamar, 'bpos_siigo_importar', junto.filas, POR_ENVIO, {}, paso('Ventas de Siigo POS', junto.filas.length));
       }
-      setResultado({ ...suma, total_facturas: ultimo.total_facturas, total: ultimo.total });
-      avisar(`Importadas ${n(filas.length)} facturas de Siigo.`);
+      if (c) {
+        if (ventasNube.length) {
+          res.ventasNube = await enPartes(llamar, 'bpos_siigo_importar', ventasNube, POR_ENVIO, { p_solo_nuevas: true },
+            paso('Facturas de Siigo Nube', ventasNube.length));
+        }
+        if (c.contable.length) {
+          res.contable = await enPartes(llamar, 'bpos_siigo_importar_contable', c.contable, 2000, {}, paso('Impuestos y propinas por factura', c.contable.length));
+        }
+      }
+      if (nube?.productos.length) {
+        res.productos = await enPartes(llamar, 'bpos_importar_productos', nube.productos, 500, {}, paso('Productos', nube.productos.length));
+        if (desactivar) res.ejemplo = await llamar('bpos_siigo_desactivar_ejemplo');
+      }
+      if (nube?.clientes.length) {
+        res.clientes = await enPartes(llamar, 'bpos_siigo_importar_clientes', nube.clientes, 1000, {}, paso('Clientes', nube.clientes.length));
+      }
+      if (c?.compras.length) {
+        res.compras = await enPartes(llamar, 'bpos_siigo_importar_compras', c.compras, 100, {}, paso('Compras', c.compras.length));
+      }
+      if (c?.gastos.length) {
+        res.gastos = await enPartes(llamar, 'bpos_siigo_importar_gastos', c.gastos, 500, {}, paso('Gastos y nómina', c.gastos.length));
+      }
+      setResultado(res);
+      avisar('Importación de Siigo lista.');
       setLecturas([]);
       onListo();
-    } catch {
-      setError('Se cortó la importación. Lo que alcanzó a subir quedó guardado: vuelve a darle «Importar» y sigue sin duplicar.');
+    } catch (e) {
+      setResultado(Object.keys(res).length ? res : null);
+      setError(`Se cortó la importación${e?.message ? ` (${e.message})` : ''}. Lo que alcanzó a subir quedó guardado: vuelve a darle «Importar» y sigue sin duplicar.`);
     } finally { setAvance(null); }
   };
 
   return (
     <section className="tarjeta" style={{ display: 'grid', gap: 12 }}>
       <div>
-        <h3 style={{ marginBottom: 6 }}>Importar ventas de Siigo POS</h3>
-        <ol className="peq" style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4 }}>
-          <li>En Siigo POS entra a <b>Reportes → Ventas e ingresos → Filtros</b>, elige el periodo <b>Personalizado</b> con las fechas y dale <b>Filtrar</b>.</li>
-          <li>Dale <b>Descargar Excel</b>. Siigo exporta máximo 10.000 facturas por archivo: si el periodo tiene más, descárgalo en partes.</li>
-          <li>Sube aquí uno o varios archivos. Si subes un archivo otra vez, no se duplica nada: solo se actualiza lo que cambió en Siigo.</li>
-        </ol>
+        <h3 style={{ marginBottom: 6 }}>Importar desde Siigo</h3>
+        <p className="peq" style={{ margin: '0 0 6px' }}>Sube los archivos tal como los descarga Siigo, todos juntos o de a uno. Cada archivo se reconoce solo:</p>
+        <ul className="peq" style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4 }}>
+          <li><b>Siigo POS → Reportes → Ventas e ingresos</b> (Descargar Excel): facturas con turno, vendedor y medio de pago. Máximo 10.000 facturas por archivo: si hay más, descárgalo en partes.</li>
+          <li><b>Siigo Nube → Contabilidad → Movimiento auxiliar por tercero y cuenta contable</b> (Excel): de aquí salen los impuestos y propinas de cada factura, las facturas electrónicas y notas crédito de Siigo Nube, las compras, los gastos y la nómina.</li>
+          <li><b>Cuentas por pagar detallada por documento</b>: para dejar en «Por pagar» las compras que Siigo tiene pendientes. <b>Compras, gastos y documento soporte</b>: el número de factura del proveedor.</li>
+          <li><b>Listado de productos / servicios</b> y <b>Saldos de inventario</b>: catálogo, precios, impuesto y existencias. <b>Búsqueda de terceros</b>: los clientes con documento.</li>
+        </ul>
         {ultima && <p className="peq suave" style={{ marginBottom: 0 }}>La factura más reciente guardada es del {fechaHora(ultima)}: para ponerte al día, descarga desde ese día.</p>}
-        <p className="peq suave" style={{ marginBottom: 0 }}>Los clientes con documento de esas facturas (no el consumidor final) se agregan a Clientes si no estaban.</p>
+        <p className="peq suave" style={{ marginBottom: 0 }}>Subir un archivo otra vez no duplica nada: solo se actualiza lo que cambió en Siigo. Las compras viejas no mueven el inventario ni la caja.</p>
       </div>
       <label className="btn" style={{ justifySelf: 'start' }}>
         {leyendo ? 'Leyendo…' : lecturas.length ? 'Agregar otro archivo' : 'Elegir archivos de Siigo (.xlsx)'}
@@ -368,16 +443,16 @@ function Importar({ ultima, onListo }) {
       {error && <div className="aviso-leida" role="alert"><b>{error}</b></div>}
       {lecturas.length > 0 && (
         <div className="tabla-wrap"><table className="apilar">
-          <thead><tr><th>Archivo</th><th>Periodo de Siigo</th><th className="n">Facturas</th><th>Desde – hasta</th><th className="n">Total</th><th /></tr></thead>
+          <thead><tr><th>Archivo</th><th>Reporte</th><th>Contenido</th><th /></tr></thead>
           <tbody>{lecturas.map((l) => (
             <tr key={l.archivo}>
               <td data-l="Archivo"><b>{l.archivo}</b>{l.caja ? <div className="peq suave">{l.empresa} · {l.caja}</div> : null}</td>
-              {l.error ? <td colSpan={4} style={{ color: 'var(--alerta)' }}>{l.error}</td> : <>
-                <td data-l="Periodo">{l.periodo || '—'}</td>
-                <td className="n" data-l="Facturas">{n(l.filas.length)}
-                  {l.errores.length > 0 && <div className="peq" style={{ color: 'var(--alerta)' }}>{l.errores.length} sin leer</div>}</td>
-                <td data-l="Fechas" style={{ whiteSpace: 'nowrap' }}>{l.desde ? `${fecha(l.desde)} – ${fecha(l.hasta)}` : '—'}</td>
-                <td className="n" data-l="Total">{pesosC(l.total)}</td>
+              {l.error ? <td colSpan={2} style={{ color: 'var(--alerta)' }}>{l.error}</td> : <>
+                <td data-l="Reporte">{NOMBRE_TIPO[l.tipo]}</td>
+                <td data-l="Contenido">{l.tipo === 'ventas_pos'
+                  ? <>{n(l.filas.length)} facturas{l.desde ? `, ${fecha(l.desde)} – ${fecha(l.hasta)}` : ''} · {pesosC(l.total)}
+                    {l.errores.length > 0 && <div className="peq" style={{ color: 'var(--alerta)' }}>{l.errores.length} sin leer</div>}</>
+                  : `${n(l.filasLeidas)} filas`}</td>
               </>}
               <td><button className="btn chico fantasma" onClick={() => setLecturas((v) => v.filter((x) => x !== l))} aria-label={`Quitar ${l.archivo}`}>Quitar</button></td>
             </tr>
@@ -392,31 +467,86 @@ function Importar({ ultima, onListo }) {
           </ul>
         </div>
       )}
-      {junto?.avisos?.length > 0 && (
-        <div className="aviso-leida"><ul className="peq" style={{ margin: 0, paddingLeft: 18 }}>{junto.avisos.map((a) => <li key={a}>{a}</li>)}</ul></div>
+      {[...(junto?.avisos || []), ...(nube?.avisos || [])].length > 0 && (
+        <div className="aviso-leida"><ul className="peq" style={{ margin: 0, paddingLeft: 18 }}>
+          {[...(junto?.avisos || []), ...(nube?.avisos || [])].map((a) => <li key={a}>{a}</li>)}
+        </ul></div>
       )}
-      {junto && junto.filas.length > 0 && (
-        <div className="rejilla2">
-          <div>
-            <p style={{ margin: '0 0 6px' }}><b>{n(junto.filas.length)} facturas</b> sin repetir, del {fecha(junto.desde)} al {fecha(junto.hasta)}.</p>
-            <MediosTabla r={{ ...junto.porMedio, total: junto.total }} />
-            <p className="peq suave" style={{ marginBottom: 0 }}>
-              {Object.entries(junto.porEstado).map(([k, v]) => `${n(v)} ${k}`).join(' · ')}. Compáralo con el total que muestra Siigo para esas fechas.
-            </p>
+      {hayAlgo && (
+        <div style={{ display: 'grid', gap: 10 }}>
+          <h3>Esto se va a importar</h3>
+          <div className="rejilla2">
+            {junto && junto.filas.length > 0 && (
+              <div className="tarjeta">
+                <b>Ventas de Siigo POS</b>
+                <p className="peq" style={{ margin: '4px 0 6px' }}>{n(junto.filas.length)} facturas sin repetir, del {fecha(junto.desde)} al {fecha(junto.hasta)}.</p>
+                <MediosTabla r={{ ...junto.porMedio, total: junto.total }} />
+                <p className="peq suave" style={{ marginBottom: 0 }}>
+                  {Object.entries(junto.porEstado).map(([k, v]) => `${n(v)} ${k}`).join(' · ')}. Compáralo con el total que muestra Siigo para esas fechas.
+                </p>
+              </div>
+            )}
+            {c && (
+              <div className="tarjeta">
+                <b>Del libro auxiliar ({dia(c.resumen.desde)} – {dia(c.resumen.hasta)})</b>
+                <table style={{ marginTop: 6 }}><tbody>
+                  <tr><td>Impuestos y propinas de {n(c.contable.length)} facturas</td>
+                    <td className="n">INC {pesos(c.resumen.inc)}{c.resumen.iva ? ` · IVA ${pesos(c.resumen.iva)}` : ''} · propinas {pesos(c.resumen.propinas)}</td></tr>
+                  {ventasNube.length > 0 && <tr><td>Facturas y notas que no están en el Excel de Siigo POS</td>
+                    <td className="n">{n(ventasNube.length)} · {pesosC(ventasNube.reduce((a, v) => a + v.total, 0))}</td></tr>}
+                  <tr><td>Compras (proveedores, mercancía y activos)</td><td className="n">{n(c.compras.length)} · {pesos(c.resumen.total_compras)}</td></tr>
+                  <tr><td>&nbsp;&nbsp;de ellas, quedan por pagar</td><td className="n">{n(c.resumen.por_pagar)} · {pesos(c.resumen.total_por_pagar)}</td></tr>
+                  {Object.entries(c.resumen.por_categoria).sort((a, b) => b[1] - a[1]).map(([k, v]) => (
+                    <tr key={k}><td>Gastos: {CATEGORIA_GASTO[k] || k}</td><td className="n">{pesos(v)}</td></tr>
+                  ))}
+                </tbody></table>
+                {c.resumen.sin_asignar.length > 0 && (
+                  <p className="peq suave" style={{ marginBottom: 0 }}>
+                    En cuentas por pagar de Siigo quedan saldos que no corresponden a una compra de este periodo
+                    ({c.resumen.sin_asignar.slice(0, 4).map((x) => `${x.nombre} ${pesos(x.valor)}`).join(', ')}{c.resumen.sin_asignar.length > 4 ? '…' : ''}):
+                    no se importan; revísalos en Siigo.
+                  </p>
+                )}
+              </div>
+            )}
+            {nube?.productos.length > 0 && (
+              <div className="tarjeta">
+                <b>Productos</b>
+                <p className="peq" style={{ margin: '4px 0 6px' }}>
+                  {n(nube.productos.length)} productos y servicios con precio e impuesto de Siigo
+                  ({Object.entries(nube.productos.reduce((a, p) => ({ ...a, [p.categoria]: (a[p.categoria] || 0) + 1 }), {})).map(([k, v]) => `${k} ${v}`).join(', ')}).
+                  {' '}{n(nube.productos.filter((p) => p.stock).length)} con existencias según Siigo; los demás quedan en 0 para contarlos.
+                </p>
+                <label className="fila peq"><input type="checkbox" checked={desactivar} onChange={(e) => setDesactivar(e.target.checked)} />
+                  Desactivar los productos de ejemplo de la app que nunca se usaron</label>
+              </div>
+            )}
+            {nube?.clientes.length > 0 && (
+              <div className="tarjeta">
+                <b>Clientes</b>
+                <p className="peq" style={{ margin: '4px 0 0' }}>{n(nube.clientes.length)} terceros de Siigo que compraron con su documento. Los que ya estén (mismo documento) no se repiten.</p>
+              </div>
+            )}
           </div>
-          <div style={{ alignSelf: 'end', display: 'grid', gap: 8 }}>
-            {avance != null && <div className="peq">Importando {n(avance)} de {n(junto.filas.length)}…</div>}
-            <button className="btn primario" disabled={avance != null || malos.length > 0} onClick={importar}>
-              Importar {n(junto.filas.length)} facturas · {pesos(junto.total)}
-            </button>
+          <div className="fila" style={{ alignItems: 'center' }}>
+            <button className="btn primario" disabled={avance != null || malos.length > 0} onClick={importar}>Importar todo</button>
+            {avance && <span className="peq">{avance.texto}: {n(avance.hechas)} de {n(avance.total)}…</span>}
             {malos.length > 0 && <span className="peq suave">Quita o arregla los archivos con problemas para importar.</span>}
           </div>
         </div>
       )}
       {resultado && (
         <div className="aviso-leida" role="status" style={{ background: '#eef6ef', borderColor: '#b7d8bd' }}>
-          <b>Listo.</b> {n(resultado.nuevas)} facturas nuevas, {n(resultado.actualizadas)} actualizadas y {n(resultado.sin_cambios)} que ya estaban iguales.
-          {resultado.clientes_nuevos > 0 ? ` ${n(resultado.clientes_nuevos)} clientes nuevos en Clientes.` : ''} Ahora hay {n(resultado.total_facturas)} facturas de Siigo guardadas por {pesosC(resultado.total)}.
+          <b>{error ? 'Alcanzó a quedar guardado:' : 'Listo.'}</b>
+          <ul className="peq" style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+            {resultado.ventas && <li>Ventas de Siigo POS: {n(resultado.ventas.nuevas)} nuevas, {n(resultado.ventas.actualizadas)} actualizadas, {n(resultado.ventas.sin_cambios)} iguales.{resultado.ventas.clientes_nuevos ? ` ${n(resultado.ventas.clientes_nuevos)} clientes nuevos.` : ''}</li>}
+            {resultado.ventasNube && <li>Facturas de Siigo Nube: {n(resultado.ventasNube.nuevas)} nuevas.</li>}
+            {resultado.contable && <li>Impuestos y propinas de {n(resultado.contable.guardadas)} facturas.</li>}
+            {resultado.productos && <li>Productos: {n(resultado.productos.creados)} nuevos y {n(resultado.productos.actualizados)} actualizados{resultado.ejemplo?.desactivados ? `; ${n(resultado.ejemplo.desactivados)} de ejemplo desactivados` : ''}.</li>}
+            {resultado.clientes && <li>Clientes: {n(resultado.clientes.nuevos)} nuevos ({n(resultado.clientes.ya_estaban)} ya estaban).</li>}
+            {resultado.compras && <li>Compras: {n(resultado.compras.nuevas)} nuevas, {n(resultado.compras.actualizadas)} actualizadas; {n(resultado.compras.por_pagar)} por pagar.</li>}
+            {resultado.gastos && <li>Gastos y nómina: {n(resultado.gastos.nuevos)} nuevos, {n(resultado.gastos.actualizados)} actualizados.</li>}
+          </ul>
         </div>
       )}
     </section>

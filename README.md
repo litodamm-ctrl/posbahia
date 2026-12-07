@@ -147,6 +147,33 @@ reportes por mes, día, turno y vendedor, y búsqueda de facturas (número, clie
   línea, otros, crédito), turno, vendedor, cliente, tipo y estado. Los turnos se arman con sus facturas (primera y
   última venta); la base y el conteo de caja de Siigo no vienen en ese Excel.
 
+### Siigo Nube (contabilidad, compras, gastos, nómina, productos y clientes)
+
+En el mismo *Importar* se suben, todos juntos, estos reportes de Siigo Nube; cada archivo se reconoce por sus columnas
+(`src/lib/siigoNube.js`):
+
+- **Movimiento auxiliar por tercero y cuenta contable** (Excel): por cada factura de venta, su base de productos y de
+  servicios, impoconsumo, IVA, propina y descuentos (`bpos_siigo_contable`). Con eso el Resumen y el Histórico usan los
+  impuestos reales y las ventas **sin propina** (el total de Siigo la incluye). También trae las facturas electrónicas
+  (FV-1) y notas crédito de Siigo Nube, que no están en el Excel de Siigo POS (no pisan las de Siigo POS).
+  De ese libro salen además:
+  - **Compras**: documentos con débito a inventario (1435), costos (6135/6136/7105) o activos (15, 16, 17); proveedor =
+    el tercero que quedó en 2205. Sin productos: no mueven existencias ni caja.
+  - **Gastos y nómina**: débitos a clases 5, 6 y 7 por documento, cuenta y tercero, con el IVA repartido. Sueldos,
+    aportes (seguridad social), prestaciones, jornales y profesores de pádel (6180 «clase») van a Nómina con su periodo.
+    No entran depreciaciones, descuentos comerciales (5305 35) ni ajustes al peso.
+- **Cuentas por pagar detallada por documento**: por proveedor se netean facturas y saldos a favor; lo pendiente se
+  asigna a sus documentos más recientes, que quedan como compras **por pagar** (con vencimiento). Un gasto pendiente
+  (arriendo, un profesor) también queda como compra a crédito, para pagarlo desde la app.
+- **Compras, gastos y documento soporte**: el número de factura del proveedor.
+- **Listado de productos / servicios** y **Saldos de inventario**: catálogo con precio, impuesto (Impoconsumo → INC 8,
+  IVA → IVA, sin impuesto → exento) y categoría de la app; existencias solo las positivas. Opción para desactivar los
+  productos de ejemplo que nunca se usaron.
+- **Búsqueda de terceros**: clientes con documento, solo los que aparecen en ventas o cartera (1305) del libro.
+
+Todo es repetible sin duplicar (`siigo_ref` en compras y gastos). Ojo: volver a subir productos pone otra vez los precios
+y existencias de Siigo.
+
 ## Lectura de facturas con foto
 
 La función de Netlify `leer-factura` lee la foto con IA; la llave nunca llega al navegador. Sirve cualquiera de las dos:

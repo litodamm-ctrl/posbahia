@@ -29,6 +29,7 @@ Punto de venta propio de Bahía Pádel & Social Club para el bar, la cafetería,
   - **Gastos**: arriendo, servicios, mantenimiento, publicidad, impuestos y demás; si se pagan con el efectivo de la caja salen como salida de caja.
   - **Foto de la factura** (compras y gastos): «Tomar foto de la factura» (en celular o tablet abre la cámara) o «Subir foto o PDF». La app lee proveedor, NIT, número, fecha, renglones (reconoce los productos del inventario y las cajas o canastas), descuento, impuestos, total y forma de pago, y llena el formulario. Nada se guarda hasta que el administrador revisa, corrige y confirma; si el total leído no cuadra con los renglones, lo avisa. Hasta 4 páginas por factura.
   - **Nómina**: pagos por empleado con periodo, devengado, deducciones y neto; seguridad social (PILA), prestaciones y liquidaciones.
+  - **Histórico Siigo**: las ventas de antes de la app, importadas de Siigo POS (ver abajo).
   - **Informes** para descargar (CSV que abre en Excel): resumen, ventas por comprobante, ventas detalladas, por producto, por día, impoconsumo, compras, cuentas por pagar, gastos, nómina, cierres de caja, turnos de cajeros, cancelaciones, inventario valorizado y clientes.
 - **Ticket térmico** de 80 o 58 mm: pre-cuenta, estado de cuenta (con propina sugerida), comprobante y cierre de caja.
 - **Roles**: cajero y administrador. Varias pantallas a la vez (tablet en la barra, PC en caja): se sincronizan cada 5 segundos.
@@ -129,6 +130,22 @@ internet al menos una vez y no cerrar sesión ni borrar los datos del navegador.
 - **Administración → Nómina → Cargar nómina desde Excel**: `.xlsx` o CSV, una fila por pago (plantilla en
   `public/plantilla-nomina.xlsx`). Se revisa cada fila (también repetidos de empleado, periodo y tipo) y se registra todo junto.
 - **Inventario → Importar** acepta el Excel de Siigo directamente.
+
+## Histórico de Siigo POS
+
+**Administración → Histórico Siigo** guarda las facturas que se hicieron en Siigo POS antes de la app, con
+reportes por mes, día, turno y vendedor, y búsqueda de facturas (número, cliente, documento o vendedor).
+
+- **Importar**: en Siigo POS, Reportes → Ventas e ingresos → Filtros → periodo *Personalizado* → Filtrar →
+  **Descargar Excel**, y súbelo en *Importar*. Siigo exporta **máximo 10.000 facturas por archivo**: si el
+  periodo tiene más, descárgalo en partes (la app avisa si un archivo llegó cortado o faltan números).
+- Se puede subir el mismo archivo otra vez: no duplica, solo actualiza lo que cambió. Para ponerse al día
+  (por ejemplo, el día del cambio de Siigo a la app) se descarga desde la última fecha importada.
+- Los clientes con documento de esas facturas (no el consumidor final) entran a Clientes con origen «Siigo POS»,
+  sin repetir documentos (900123456 y 900123456-7 son el mismo).
+- Siigo **no exporta los productos de cada factura**: hay total, medios de pago (efectivo, tarjetas, pagos en
+  línea, otros, crédito), turno, vendedor, cliente, tipo y estado. Los turnos se arman con sus facturas (primera y
+  última venta); la base y el conteo de caja de Siigo no vienen en ese Excel.
 
 ## Lectura de facturas con foto
 

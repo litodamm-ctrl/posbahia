@@ -1282,3 +1282,85 @@ test('sin conexión con factura electrónica: apagada por defecto, siempre con d
   r = await rpc('bpos_venta_sin_conexion', { p: { id: crypto.randomUUID(), nombre: c.nombre, cuenta_id: c.id, cobrada: true, propina: null, items: [], fe: false, pagos: [{ metodo: 'efectivo', monto: c.saldo }] } });
   assert.equal(r.cuenta.fe_estado, 'no_aplica');
 });
+
+test('histórico de Siigo: importa las facturas sin duplicar, suma los clientes nuevos y da reportes por día, turno y vendedor', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  const f = (n, fecha, extra = {}) => ({
+    comprobante: `FV-4-${n}`, turno: 10, fecha, tipo: 'Factura de venta', estado: 'Aprobado', cliente_doc: '222222222222',
+    cliente_nombre: 'Consumidor Final', vendedor: 'Tania  De La Hoz', caja: 'Caja principal',
+    efectivo: 0, tarjetas: 0, pagos_linea: 0, otros: 0, credito: 0, devoluciones: 0, total: 0, ...extra,
+  });
+  const filas = [
+    f(1, '2026-01-11T14:20:00-05:00', { efectivo: 12000, total: 12000 }),
+    f(2, '2026-01-11T23:50:00-05:00', { tarjetas: 50000.5, total: 50000.5, cliente_doc: '43028637', cliente_nombre: 'tomas capria' }),
+    f(3, '2026-01-12T00:10:00-05:00', { turno: 11, efectivo: 10000, tarjetas: 5000, total: 15000, vendedor: 'Shaira' }),
+    f(4, '2026-01-12T09:00:00-05:00', { turno: 11, credito: 7000, total: 7000, estado: 'Rechazado', cliente_doc: '901618944', cliente_nombre: 'Vadar sas', vendedor: 'Shaira' }),
+    { ...f(1, '2026-03-04T07:39:00-05:00', { otros: 9000, total: 9000 }), comprobante: 'FV-2-1', tipo: 'Doc. de ingreso', estado: 'Guardado' },
+    f(5, '2026-01-12T10:00:00-05:00', { turno: 11, efectivo: 1000, total: 1000, cliente_doc: '1', cliente_nombre: 'Cliente Ejemplo' }),
+  ];
+  // Vadar ya estaba con el dígito de verificación: no se repite
+  await comoUsuario(ADMIN.id);
+  await rpc('bpos_guardar_cliente', { p: { nombre: 'Vadar SAS', documento: '901618944-1' } });
+
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_siigo_importar', { p_filas: filas }), /administrador/);
+  await rechaza(rpc('bpos_siigo_reporte', {}), /administrador/);
+  await rechaza(rpc('bpos_siigo_facturas', {}), /administrador/);
+  await comoUsuario(ADMIN.id);
+  await rechaza(rpc('bpos_siigo_importar', { p_filas: [] }), /No hay facturas/);
+  await rechaza(rpc('bpos_siigo_importar', { p_filas: [{ ...filas[0], comprobante: 'Total General' }] }), /no tiene número, fecha o total/);
+  await rechaza(rpc('bpos_siigo_importar', { p_filas: [{ ...filas[0], fecha: '06/12/2026' }] }), /FV-4-1 no tiene número, fecha o total/);
+
+  let r = await rpc('bpos_siigo_importar', { p_filas: filas });
+  assert.deepEqual([r.recibidas, r.nuevas, r.actualizadas, r.sin_cambios, r.clientes_nuevos, r.total_facturas], [6, 6, 0, 0, 1, 6]);
+  assert.equal(Number(r.total), 12000 + 50000.5 + 15000 + 7000 + 9000 + 1000);
+
+  // El mismo archivo otra vez no duplica; si Siigo cambió una factura, se actualiza
+  r = await rpc('bpos_siigo_importar', { p_filas: filas });
+  assert.deepEqual([r.nuevas, r.actualizadas, r.sin_cambios, r.clientes_nuevos, r.total_facturas], [0, 0, 6, 0, 6]);
+  r = await rpc('bpos_siigo_importar', { p_filas: [{ ...filas[3], estado: 'Aprobado' }, f(6, '2026-01-13T12:00:00-05:00', { turno: 12, efectivo: 3000, total: 3000 })] });
+  assert.deepEqual([r.nuevas, r.actualizadas, r.sin_cambios, r.total_facturas], [1, 1, 0, 7]);
+
+  const { clientes } = await rpc('bpos_clientes');
+  const tomas = clientes.find((k) => k.documento === '43028637');
+  assert.deepEqual([tomas.nombre, tomas.origen], ['Tomas Capria', 'siigo']);
+  assert.equal(clientes.filter((k) => (k.documento || '').startsWith('901618944')).length, 1);
+  assert.equal(clientes.find((k) => k.documento === '222222222222'), undefined, 'el consumidor final no es cliente');
+  assert.equal(clientes.find((k) => k.documento === '1'), undefined);
+
+  const rep = await rpc('bpos_siigo_reporte', {});
+  assert.equal(rep.hay_datos, true);
+  assert.equal(rep.facturas, 7);
+  assert.equal(Number(rep.efectivo), 12000 + 10000 + 1000 + 3000);
+  assert.equal(Number(rep.tarjetas), 55000.5);
+  assert.equal(rep.turnos, 3);
+  // Por día en hora de Colombia: la de las 23:50 es del 11 y la de las 00:10, del 12
+  const dia = Object.fromEntries(rep.por_dia.map((d) => [d.dia, d]));
+  assert.equal(dia['2026-01-11'].facturas, 2);
+  assert.equal(dia['2026-01-12'].facturas, 3);
+  const t11 = rep.por_turno.find((t) => t.turno === 11);
+  assert.deepEqual([t11.facturas, Number(t11.total), t11.vendedores], [3, 23000, ['Shaira', 'Tania De La Hoz']], 'quien más vendió en el turno, primero');
+  assert.equal(rep.por_turno[0].turno, 12, 'el turno más reciente primero');
+  assert.equal(rep.por_mes.length, 2);
+  assert.equal(rep.por_vendedor.find((v) => v.vendedor === 'Tania De La Hoz').facturas, 5, 'los espacios dobles del nombre se juntan');
+  assert.ok(rep.por_tipo.some((t) => t.tipo === 'Doc. de ingreso' && t.estado === 'Guardado'));
+
+  const enero = await rpc('bpos_siigo_reporte', { p_desde: '2026-01-12', p_hasta: '2026-01-12' });
+  assert.equal(enero.facturas, 3);
+  assert.equal(enero.total_facturas, 7, 'el total guardado no depende del periodo');
+
+  // Facturas: por número, por documento, por nombre (sin tildes) y por turno
+  let b = await rpc('bpos_siigo_facturas', { p_q: '3' });
+  assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-3']);
+  b = await rpc('bpos_siigo_facturas', { p_q: 'fv-2-1' });
+  assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-2-1']);
+  b = await rpc('bpos_siigo_facturas', { p_q: '4302' });
+  assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-2']);
+  b = await rpc('bpos_siigo_facturas', { p_q: 'Tomás' });
+  assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-2']);
+  b = await rpc('bpos_siigo_facturas', { p_turno: 11, p_limite: 2 });
+  assert.equal(b.encontradas, 3);
+  assert.equal(Number(b.total), 23000);
+  assert.deepEqual(b.filas.map((x) => x.comprobante), ['FV-4-5', 'FV-4-4'], 'la más reciente primero, hasta el límite');
+  assert.equal(b.filas[0].importado_por, undefined);
+});

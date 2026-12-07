@@ -4,6 +4,7 @@ import { pesos, num, fechaHora, metodoNombre, areaNombre, CATEGORIAS_GASTO } fro
 import { escribirCsv, descargar } from '../lib/csv.js';
 import { TIPO_CANCEL } from './Caja.jsx';
 import Reportes from './Reportes.jsx';
+import HistoricoSiigo from './HistoricoSiigo.jsx';
 import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
 
 /* ------------------------------------------------------------------ */
@@ -62,10 +63,10 @@ export default function Administracion() {
         <h2>Administración</h2>
         <Seg etiqueta="Sección" valor={tab} onCambio={setTab} opciones={[
           { valor: 'resumen', texto: 'Resumen' }, { valor: 'ventas', texto: 'Ventas' }, { valor: 'compras', texto: 'Compras' }, { valor: 'gastos', texto: 'Gastos' },
-          { valor: 'nomina', texto: 'Nómina' }, { valor: 'informes', texto: 'Informes' },
+          { valor: 'nomina', texto: 'Nómina' }, { valor: 'informes', texto: 'Informes' }, { valor: 'siigo', texto: 'Histórico Siigo' },
         ]} />
       </div>
-      {tab === 'ventas' ? <Reportes incrustado /> : <div className="fila">
+      {tab === 'siigo' ? <HistoricoSiigo /> : tab === 'ventas' ? <Reportes incrustado /> : <div className="fila">
         <Seg etiqueta="Periodo" valor={preset} onCambio={elegir} opciones={[
           { valor: 'mes', texto: 'Este mes' }, { valor: 'pasado', texto: 'Mes pasado' }, { valor: 'bimestre', texto: 'Bimestre' },
           { valor: 'anio', texto: 'Este año' }, { valor: 'otro', texto: 'Fechas' },
@@ -76,7 +77,7 @@ export default function Administracion() {
         </>}
         {preset !== 'otro' && <span className="peq suave">{fechaCorta(desde)} – {fechaCorta(hasta)}</span>}
       </div>}
-      {tab === 'ventas' ? null : !valido ? <div className="vacio">Revisa las fechas.</div> : <>
+      {tab === 'ventas' || tab === 'siigo' ? null : !valido ? <div className="vacio">Revisa las fechas.</div> : <>
         {tab === 'resumen' && <Resumen {...props} irA={setTab} />}
         {tab === 'compras' && <Compras {...props} />}
         {tab === 'gastos' && <Gastos {...props} />}

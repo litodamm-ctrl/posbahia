@@ -378,6 +378,38 @@ create table if not exists public.bpos_sin_conexion (
   subida_en timestamptz not null default now()
 );
 
+-- v8: histórico de Siigo POS. Una fila por documento del Excel «Ventas e ingresos» de Siigo POS
+-- (Reportes → Ventas e ingresos → Descargar Excel). Siigo no exporta los productos de cada factura:
+-- solo el total, los medios de pago, el turno, el vendedor y el cliente.
+create table if not exists public.bpos_siigo_ventas (
+  comprobante text primary key,
+  prefijo text not null,
+  numero bigint not null,
+  turno int,
+  fecha timestamptz not null,
+  tipo text not null default 'Factura de venta',
+  estado text not null default 'Aprobado',
+  cliente_doc text,
+  cliente_nombre text,
+  vendedor text,
+  caja text,
+  efectivo numeric(14,2) not null default 0,
+  tarjetas numeric(14,2) not null default 0,
+  pagos_linea numeric(14,2) not null default 0,
+  otros numeric(14,2) not null default 0,
+  credito numeric(14,2) not null default 0,
+  devoluciones numeric(14,2) not null default 0,
+  total numeric(14,2) not null default 0,
+  importado_por uuid references public.bpos_usuarios(user_id),
+  importado_en timestamptz not null default now()
+);
+create index if not exists bpos_siigo_ventas_fecha on public.bpos_siigo_ventas (fecha);
+create index if not exists bpos_siigo_ventas_turno on public.bpos_siigo_ventas (turno, fecha);
+-- Los clientes de las facturas de Siigo entran a la base de clientes con origen «siigo».
+alter table public.bpos_clientes drop constraint if exists bpos_clientes_origen_check;
+alter table public.bpos_clientes add constraint bpos_clientes_origen_check
+  check (origen in ('pos', 'padel_manager', 'reserva', 'siigo'));
+
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
 -- directamente con la clave pública; todo pasa por las funciones bpos_*.
@@ -388,7 +420,8 @@ begin
   foreach t in array array['bpos_usuarios','bpos_config','bpos_categorias','bpos_productos','bpos_mesas',
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
                            'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
-                           'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion'] loop
+                           'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion',
+                           'bpos_siigo_ventas'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -3030,6 +3063,201 @@ begin
                        'cuenta_existente', v_existente, 'aparte', v_aparte, 'quedo_abierta', v_quedo, 'cobrado', v_total_pagos));
   return jsonb_build_object('ya_estaba', false, 'existente', v_existente, 'quedo_abierta', v_quedo,
                             'cuenta', public.bpos__cuenta_json(v_cuenta));
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Histórico de Siigo POS (administrador). El navegador lee los Excel «Ventas e ingresos» de Siigo POS
+-- y los manda por partes. Subir otra vez el mismo archivo no duplica: actualiza lo que cambió.
+-- p_filas: [{"comprobante":"FV-4-12993","turno":666,"fecha":"2026-12-06T22:11:00-05:00","tipo":"Factura de venta",
+--   "estado":"Aprobado","cliente_doc":"222222222222","cliente_nombre":"Consumidor Final","vendedor":"Shaira Alejandra",
+--   "caja":"Caja principal","efectivo":0,"tarjetas":0,"pagos_linea":0,"otros":12000,"credito":0,"devoluciones":0,"total":12000}]
+-- Los clientes de las facturas (no el consumidor final) entran a Clientes si su documento no está ya.
+-- ---------------------------------------------------------------------
+create or replace function public.bpos_siigo_importar(p_filas jsonb)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_malo text;
+  v_distintas int;
+  v_nuevas int := 0;
+  v_cambiadas int := 0;
+  v_clientes int := 0;
+  v_res jsonb;
+begin
+  if p_filas is null or jsonb_typeof(p_filas) <> 'array' or jsonb_array_length(p_filas) = 0 then
+    raise exception 'No hay facturas para importar.';
+  end if;
+  if jsonb_array_length(p_filas) > 5000 then
+    raise exception 'Máximo 5.000 facturas por envío.';
+  end if;
+  select coalesce(nullif(btrim(x.comprobante), ''), '(sin número)') into v_malo
+    from jsonb_to_recordset(p_filas) as x(comprobante text, fecha text, total numeric)
+   where x.comprobante is null or upper(btrim(x.comprobante)) !~ '^[A-Z0-9]+(-[A-Z0-9]+)*-[0-9]{1,15}$'
+      or coalesce(x.fecha, '') !~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}' or x.total is null
+   limit 1;
+  if found then
+    raise exception 'La factura % no tiene número, fecha o total válidos.', v_malo;
+  end if;
+  select count(distinct upper(btrim(x.comprobante))) into v_distintas
+    from jsonb_to_recordset(p_filas) as x(comprobante text);
+
+  with f as (
+    select distinct on (upper(btrim(x.comprobante)))
+           upper(btrim(x.comprobante)) as comprobante, x.turno, x.fecha::timestamptz as fecha,
+           coalesce(nullif(left(regexp_replace(btrim(coalesce(x.tipo, '')), '\s+', ' ', 'g'), 60), ''), 'Factura de venta') as tipo,
+           coalesce(nullif(left(regexp_replace(btrim(coalesce(x.estado, '')), '\s+', ' ', 'g'), 30), ''), 'Aprobado') as estado,
+           left(public.bpos__doc(x.cliente_doc), 30) as cliente_doc,
+           nullif(left(regexp_replace(btrim(coalesce(x.cliente_nombre, '')), '\s+', ' ', 'g'), 150), '') as cliente_nombre,
+           nullif(left(regexp_replace(btrim(coalesce(x.vendedor, '')), '\s+', ' ', 'g'), 100), '') as vendedor,
+           nullif(left(regexp_replace(btrim(coalesce(x.caja, '')), '\s+', ' ', 'g'), 60), '') as caja,
+           round(coalesce(x.efectivo, 0), 2) as efectivo, round(coalesce(x.tarjetas, 0), 2) as tarjetas,
+           round(coalesce(x.pagos_linea, 0), 2) as pagos_linea, round(coalesce(x.otros, 0), 2) as otros,
+           round(coalesce(x.credito, 0), 2) as credito, round(coalesce(x.devoluciones, 0), 2) as devoluciones,
+           round(x.total, 2) as total
+      from jsonb_to_recordset(p_filas) as x(comprobante text, turno int, fecha text, tipo text, estado text, cliente_doc text,
+             cliente_nombre text, vendedor text, caja text, efectivo numeric, tarjetas numeric, pagos_linea numeric,
+             otros numeric, credito numeric, devoluciones numeric, total numeric)
+     order by upper(btrim(x.comprobante)), x.fecha desc
+  ), up as (
+    insert into public.bpos_siigo_ventas as v (comprobante, prefijo, numero, turno, fecha, tipo, estado, cliente_doc,
+        cliente_nombre, vendedor, caja, efectivo, tarjetas, pagos_linea, otros, credito, devoluciones, total, importado_por)
+    select f.comprobante, regexp_replace(f.comprobante, '-[0-9]+$', ''), substring(f.comprobante from '([0-9]+)$')::bigint,
+           f.turno, f.fecha, f.tipo, f.estado, f.cliente_doc, f.cliente_nombre, f.vendedor, f.caja,
+           f.efectivo, f.tarjetas, f.pagos_linea, f.otros, f.credito, f.devoluciones, f.total, v_uid
+      from f
+    on conflict (comprobante) do update
+       set turno = excluded.turno, fecha = excluded.fecha, tipo = excluded.tipo, estado = excluded.estado,
+           cliente_doc = excluded.cliente_doc, cliente_nombre = excluded.cliente_nombre, vendedor = excluded.vendedor,
+           caja = coalesce(excluded.caja, v.caja), efectivo = excluded.efectivo, tarjetas = excluded.tarjetas,
+           pagos_linea = excluded.pagos_linea, otros = excluded.otros, credito = excluded.credito,
+           devoluciones = excluded.devoluciones, total = excluded.total,
+           importado_por = excluded.importado_por, importado_en = now()
+     where (v.turno, v.fecha, v.tipo, v.estado, v.cliente_doc, v.cliente_nombre, v.vendedor, v.efectivo, v.tarjetas,
+            v.pagos_linea, v.otros, v.credito, v.devoluciones, v.total)
+           is distinct from
+           (excluded.turno, excluded.fecha, excluded.tipo, excluded.estado, excluded.cliente_doc, excluded.cliente_nombre,
+            excluded.vendedor, excluded.efectivo, excluded.tarjetas, excluded.pagos_linea, excluded.otros, excluded.credito,
+            excluded.devoluciones, excluded.total)
+    returning (v.xmax = 0) as nueva
+  )
+  select count(*) filter (where nueva), count(*) filter (where not nueva) into v_nuevas, v_cambiadas from up;
+
+  -- Clientes: uno por documento (el nombre de su factura más reciente); no se repite un documento que ya
+  -- esté en la base, aunque allá tenga el dígito de verificación (900123456 = 900123456-7).
+  with c as (
+    select distinct on (doc) doc, nombre
+      from (select public.bpos__doc(x.cliente_doc) as doc,
+                   nullif(left(regexp_replace(btrim(coalesce(x.cliente_nombre, '')), '\s+', ' ', 'g'), 120), '') as nombre,
+                   x.fecha
+              from jsonb_to_recordset(p_filas) as x(cliente_doc text, cliente_nombre text, fecha text)) s
+     where doc ~ '^[0-9]{5,15}(-[0-9])?$' and doc !~ '^2{8,}$' and nombre is not null
+       and public.bpos__norm(nombre) not in ('consumidor final', 'cliente ejemplo')
+     order by doc, fecha desc
+  ), n as (
+    insert into public.bpos_clientes (nombre, documento, origen, creado_por)
+    select case when c.nombre = lower(c.nombre) then initcap(c.nombre) else c.nombre end, c.doc, 'siigo', v_uid
+      from c
+     where not exists (select 1 from public.bpos_clientes k
+                        where k.documento is not null and split_part(k.documento, '-', 1) = split_part(c.doc, '-', 1))
+    on conflict do nothing
+    returning 1
+  )
+  select count(*) into v_clientes from n;
+
+  select jsonb_build_object('recibidas', v_distintas, 'nuevas', v_nuevas, 'actualizadas', v_cambiadas,
+                            'sin_cambios', v_distintas - v_nuevas - v_cambiadas, 'clientes_nuevos', v_clientes,
+                            'total_facturas', count(*), 'desde', min(s.fecha), 'hasta', max(s.fecha),
+                            'total', coalesce(sum(s.total), 0))
+    into v_res from public.bpos_siigo_ventas s;
+  perform public.bpos__aud(v_uid, 'siigo_importar', null, v_res);
+  return v_res;
+end $$;
+
+-- Reporte del histórico: totales, por tipo, mes, día, turno y vendedor (fechas de Bogotá; sin fechas = todo).
+-- Los turnos se arman con las facturas: «desde» y «hasta» son la primera y la última venta del turno.
+create or replace function public.bpos_siigo_reporte(p_desde date default null, p_hasta date default null)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_res jsonb;
+begin
+  with v as (
+    select s.*, (s.fecha at time zone 'America/Bogota')::date as dia
+      from public.bpos_siigo_ventas s
+     where (p_desde is null or s.fecha >= p_desde::timestamp at time zone 'America/Bogota')
+       and (p_hasta is null or s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota')
+  ), tv as (
+    select turno, jsonb_agg(vendedor order by n desc, vendedor) as vendedores
+      from (select turno, coalesce(vendedor, 'Sin vendedor') as vendedor, count(*) as n from v group by 1, 2) x
+     group by turno
+  )
+  select jsonb_build_object(
+    'facturas', count(*), 'total', coalesce(sum(v.total), 0),
+    'efectivo', coalesce(sum(v.efectivo), 0), 'tarjetas', coalesce(sum(v.tarjetas), 0),
+    'pagos_linea', coalesce(sum(v.pagos_linea), 0), 'otros', coalesce(sum(v.otros), 0),
+    'credito', coalesce(sum(v.credito), 0), 'devoluciones', coalesce(sum(v.devoluciones), 0),
+    'turnos', count(distinct v.turno), 'desde', min(v.fecha), 'hasta', max(v.fecha),
+    'por_tipo', (select coalesce(jsonb_agg(to_jsonb(x) order by x.facturas desc), '[]'::jsonb)
+                   from (select tipo, estado, count(*) as facturas, sum(total) as total from v group by 1, 2) x),
+    'por_mes', (select coalesce(jsonb_agg(to_jsonb(x) order by x.mes), '[]'::jsonb)
+                  from (select date_trunc('month', dia)::date as mes, count(*) as facturas, sum(total) as total,
+                               sum(efectivo) as efectivo, sum(tarjetas) as tarjetas, sum(pagos_linea) as pagos_linea,
+                               sum(otros) as otros, sum(credito) as credito, count(distinct turno) as turnos
+                          from v group by 1) x),
+    'por_dia', (select coalesce(jsonb_agg(to_jsonb(x) order by x.dia desc), '[]'::jsonb)
+                  from (select dia, count(*) as facturas, sum(total) as total, sum(efectivo) as efectivo,
+                               sum(tarjetas) as tarjetas, sum(pagos_linea) as pagos_linea, sum(otros) as otros,
+                               sum(credito) as credito
+                          from v group by 1) x),
+    'por_turno', (select coalesce(jsonb_agg(to_jsonb(x) order by x.turno desc nulls last), '[]'::jsonb)
+                    from (select v2.turno, min(v2.fecha) as desde, max(v2.fecha) as hasta, count(*) as facturas,
+                                 sum(v2.total) as total, sum(v2.efectivo) as efectivo, sum(v2.tarjetas) as tarjetas,
+                                 sum(v2.pagos_linea) as pagos_linea, sum(v2.otros) as otros, sum(v2.credito) as credito,
+                                 (select tv.vendedores from tv where tv.turno is not distinct from v2.turno) as vendedores
+                            from v v2 group by v2.turno) x),
+    'por_vendedor', (select coalesce(jsonb_agg(to_jsonb(x) order by x.total desc), '[]'::jsonb)
+                       from (select coalesce(vendedor, 'Sin vendedor') as vendedor, count(*) as facturas, sum(total) as total,
+                                    count(distinct turno) as turnos, min(fecha) as desde, max(fecha) as hasta
+                               from v group by 1) x))
+    into v_res
+    from v;
+  return v_res || (select jsonb_build_object('hay_datos', count(*) > 0, 'total_facturas', count(*),
+                                             'primera', min(fecha), 'ultima', max(fecha), 'importado_en', max(importado_en))
+                     from public.bpos_siigo_ventas);
+end $$;
+
+-- Facturas del histórico, de la más reciente a la más vieja. p_q busca por número de factura (12993 o FV-4-12993),
+-- documento o nombre del cliente y vendedor. Devuelve cuántas hay y la suma, y hasta p_limite filas.
+create or replace function public.bpos_siigo_facturas(
+  p_q text default null, p_desde date default null, p_hasta date default null, p_turno int default null,
+  p_limite int default 200)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_q text := nullif(upper(btrim(coalesce(p_q, ''))), '');
+  v_n text := public.bpos__norm(btrim(coalesce(p_q, '')));
+  v_lim int := least(greatest(coalesce(p_limite, 200), 1), 20000);
+  v_res jsonb;
+begin
+  with v as (
+    select s.*
+      from public.bpos_siigo_ventas s
+     where (p_desde is null or s.fecha >= p_desde::timestamp at time zone 'America/Bogota')
+       and (p_hasta is null or s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota')
+       and (p_turno is null or s.turno = p_turno)
+       and (v_q is null
+            or (v_q ~ '^[0-9]{1,18}$' and (s.numero::text = v_q or strpos(coalesce(s.cliente_doc, ''), v_q) = 1))
+            or (v_q !~ '^[0-9]+$' and (strpos(s.comprobante, v_q) > 0
+                                        or strpos(public.bpos__norm(s.cliente_nombre), v_n) > 0
+                                        or strpos(public.bpos__norm(s.vendedor), v_n) > 0)))
+  )
+  select jsonb_build_object(
+           'encontradas', count(*), 'total', coalesce(sum(v.total), 0),
+           'filas', coalesce((select jsonb_agg(to_jsonb(f) - 'importado_por' - 'importado_en' - 'prefijo' - 'caja' order by f.fecha desc, f.numero desc)
+                                from (select * from v order by fecha desc, numero desc limit v_lim) f), '[]'::jsonb))
+    into v_res
+    from v;
+  return v_res;
 end $$;
 
 -- ---------------------------------------------------------------------

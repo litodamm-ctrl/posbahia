@@ -177,7 +177,7 @@ function ultimaVisita(k) {
   return pos > pm ? pos : pm;
 }
 
-const ORIGEN = { padel_manager: 'Padel Manager', reserva: 'Reservas', pos: 'POS' };
+const ORIGEN = { padel_manager: 'Padel Manager', reserva: 'Reservas', pos: 'POS', siigo: 'Siigo POS' };
 
 /* ------------------------------------------------------------------ */
 /* Pantalla de clientes                                                 */

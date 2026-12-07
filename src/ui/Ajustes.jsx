@@ -54,7 +54,18 @@ function Facturacion() {
   const claves = [...new Set([...(soloInc ? [] : ['IVA 19']), 'INC 8', ...catalogo.productos.filter((p) => p.activo && Number(p.impuesto_pct) > 0 && (!soloInc || p.impuesto === 'INC')).map((p) => `${p.impuesto} ${Number(p.impuesto_pct)}`)])];
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const setDe = (grupo, k, v) => setF((x) => ({ ...x, [grupo]: { ...(x[grupo] || {}), [k]: v } }));
-  const listo = Boolean(f.documento_id && f.vendedor_id && f.pagos?.efectivo);
+  // Lo que falta para poder encenderla: el datáfono siempre factura, así que su medio de pago en Siigo es obligatorio.
+  const sinCodigo = catalogo.productos.filter((p) => p.activo && !String(p.codigo_siigo || '').trim()).length;
+  const faltan = [
+    !f.documento_id && 'tipo de documento',
+    !f.vendedor_id && 'vendedor',
+    !f.pagos?.efectivo && 'medio de pago Efectivo',
+    !f.pagos?.tarjeta && 'medio de pago Datáfono',
+    ...claves.filter((k) => !f.impuestos?.[k]).map((k) => `impuesto ${k}%`),
+    sinCodigo > 0 && !f.codigo_generico && !Object.values(f.codigos_area || {}).some(Boolean)
+      && `código de Siigo (${sinCodigo} producto${sinCodigo === 1 ? '' : 's'} sin código: pon uno genérico)`,
+  ].filter(Boolean);
+  const listo = faltan.length === 0;
   const guardar = async (cambios = {}) => {
     const nuevo = { ...f, ...cambios };
     await llamar('bpos_guardar_config', { p_clave: 'facturacion', p_valor: nuevo });
@@ -78,7 +89,8 @@ function Facturacion() {
           <i /><span>{f.activa ? 'Encendida' : 'Apagada'}</span>
         </button>
       </div>
-      {!f.activa && !listo && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>Para encenderla: conecta con Siigo, elige tipo de documento, vendedor y medios de pago, y guarda.</div>}
+      {!listo && <div className="etiqueta ambar" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>
+        {f.activa ? 'Revisa la configuración, falta: ' : 'Para encenderla conecta con Siigo, guarda la configuración y completa: '}{faltan.join(', ')}.</div>}
       <div className="fila entre conexion">
         <span className="peq">
           {conexion == null ? 'Revisando la conexión…'

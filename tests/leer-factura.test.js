@@ -1,7 +1,7 @@
 // Pruebas de la lectura de facturas con un Claude y un Supabase simulados.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { crearHandlerLeerFactura, normalizarFactura, instrucciones, ESQUEMA } from '../src/server/leer-factura-core.js';
+import { crearHandlerLeerFactura, normalizarFactura, instrucciones, ESQUEMA, elegirLector } from '../src/server/leer-factura-core.js';
 
 const PRODUCTOS = [{ codigo: 'BAR-001', nombre: 'Cerveza nacional' }, { codigo: 'BAR-012', nombre: 'Gaseosa' }];
 const LEIDA = {
@@ -87,4 +87,46 @@ test('función: errores de Claude con mensajes claros', async () => {
   assert.match((await leer(con(529, {}))).error, /ocupado/);
   assert.match((await leer(con(400, { error: { message: 'Your credit balance is too low' } }))).error, /saldo/);
   assert.match((await leer(con(200, { content: [{ type: 'tool_use', name: 'registrar_factura', input: { legible: false, tipo: 'gasto', items: [], total: 0, observaciones: 'Es una foto de un perro.' } }] }))).error, /perro/);
+});
+
+test('lector: usa la llave de ChatGPT si está; la de Claude si no', () => {
+  assert.equal(elegirLector({}), null);
+  assert.equal(elegirLector({ ANTHROPIC_API_KEY: 'sk-ant-x' }).proveedor, 'anthropic');
+  const g = elegirLector({ CHATGPT_API_KEY: ' "sk-proj-abc" ', ANTHROPIC_API_KEY: 'sk-ant-x' });
+  assert.deepEqual([g.proveedor, g.variable, g.llave, g.modelo], ['openai', 'CHATGPT_API_KEY', 'sk-proj-abc', 'gpt-6.1-terra']);
+  assert.equal(elegirLector({ OPENAI_API_KEY: 'sk-1', OPENAI_MODEL: 'gpt-6-luna' }).modelo, 'gpt-6-luna');
+  assert.equal(elegirLector({ CHATGPT_API_KEY: 'sk-1', ANTHROPIC_API_KEY: 'sk-ant-x', LECTOR_FACTURAS: 'claude' }).proveedor, 'anthropic');
+  const mal = elegirLector({ ANTHROPIC_API_KEY: 'sk-proj-xyz' });
+  assert.deepEqual([mal.proveedor, mal.variable], ['openai', 'ANTHROPIC_API_KEY'], 'llave de OpenAI puesta en la variable de Claude');
+});
+
+test('función con ChatGPT: le pasa fotos y PDF a la API de Respuestas y lee el JSON', async () => {
+  let enviado;
+  const fetchImpl = async (url, opts) => {
+    enviado = { url, opts, body: JSON.parse(opts.body) };
+    return new Response(JSON.stringify({
+      output: [{ type: 'reasoning', summary: [] }, { type: 'message', content: [{ type: 'output_text', text: JSON.stringify(LEIDA) }] }],
+    }), { status: 200 });
+  };
+  const env = { ...ENV, ANTHROPIC_API_KEY: '', CHATGPT_API_KEY: 'sk-proj-123' };
+  const h = crearHandlerLeerFactura({ env, createClient: supabase('cajero'), fetchImpl });
+  const r = await h(pedir({ destino: 'gasto', archivos: [FOTO, { tipo: 'application/pdf', datos: 'JVBERi0=' }] }));
+  const j = JSON.parse(await r.text());
+  assert.equal(j.factura.proveedor, 'Bavaria S.A.');
+  assert.equal(enviado.url, 'https://api.openai.com/v1/responses');
+  assert.equal(enviado.opts.headers.authorization, 'Bearer sk-proj-123');
+  assert.equal(enviado.body.model, 'gpt-6.1-terra');
+  assert.deepEqual(enviado.body.reasoning, { effort: 'low' });
+  assert.equal(enviado.body.text.format.type, 'json_schema');
+  assert.deepEqual(enviado.body.input[0].content.map((c) => c.type), ['input_image', 'input_file', 'input_text']);
+  assert.equal(enviado.body.input[0].content[0].image_url, 'data:image/jpeg;base64,aGVsbG8=');
+  assert.equal(enviado.body.input[0].content[1].file_data, 'data:application/pdf;base64,JVBERi0=');
+  assert.match(enviado.body.instructions, /BAR-001 · Cerveza nacional/);
+
+  const con = (status, body) => crearHandlerLeerFactura({ env, createClient: supabase(), fetchImpl: async () => new Response(JSON.stringify(body), { status }) });
+  const leer = async (hh) => JSON.parse(await (await hh(pedir({ archivos: [FOTO] }))).text());
+  assert.match((await leer(con(401, { error: { message: 'Incorrect API key' } }))).error, /CHATGPT_API_KEY de Netlify no es válida/);
+  assert.match((await leer(con(429, { error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } }))).error, /no tiene saldo/);
+  assert.match((await leer(con(429, { error: { code: 'rate_limit_exceeded' } }))).error, /ocupado/);
+  assert.match((await leer(con(200, { output_text: 'no es json' }))).error, /No se pudo leer/);
 });

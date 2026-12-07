@@ -1,8 +1,12 @@
-// Lee la foto (o el PDF) de una factura de compra o de un gasto con Claude y devuelve sus datos
-// para llenar el formulario. No registra nada: el administrador revisa y confirma en la app.
-// Variables en Netlify: ANTHROPIC_API_KEY (secreta) y, opcional, ANTHROPIC_MODEL.
+// Lee la foto (o el PDF) de una factura de compra o de un gasto con IA y devuelve sus datos para
+// llenar el formulario. No registra nada: el usuario revisa y confirma en la app.
+// Variables en Netlify (secretas), la que haya:
+//   CHATGPT_API_KEY u OPENAI_API_KEY → ChatGPT (OpenAI). Opcional: OPENAI_MODEL.
+//   ANTHROPIC_API_KEY → Claude (Anthropic). Opcional: ANTHROPIC_MODEL.
+// Si están las dos, se usa la de ChatGPT; LECTOR_FACTURAS = 'claude' o 'chatgpt' lo fija.
 
 export const MODELO = 'claude-sonnet-5-5';
+export const MODELO_OPENAI = 'gpt-6.1-terra';
 export const TIPOS = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
 export const MAX_ARCHIVOS = 4;
 export const MAX_BASE64 = 5_000_000; // ~3,7 MB entre todas las fotos
@@ -119,6 +123,26 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 });
 const sinSesion = { persistSession: false, autoRefreshToken: false };
 
+/** Qué servicio lee las facturas según las llaves que haya en Netlify. null si no hay ninguna. */
+export function elegirLector(env) {
+  const limpia = (v) => String(v || '').trim().replace(/^["']|["']$/g, '').trim();
+  const oaiVar = limpia(env.CHATGPT_API_KEY) ? 'CHATGPT_API_KEY' : limpia(env.OPENAI_API_KEY) ? 'OPENAI_API_KEY' : null;
+  const ant = limpia(env.ANTHROPIC_API_KEY);
+  const openai = (variable, llave) => ({ proveedor: 'openai', nombre: 'ChatGPT', variable, llave, modelo: limpia(env.OPENAI_MODEL) || MODELO_OPENAI });
+  const claude = { proveedor: 'anthropic', nombre: 'Claude', variable: 'ANTHROPIC_API_KEY', llave: ant, modelo: limpia(env.ANTHROPIC_MODEL) || MODELO };
+  const pref = String(env.LECTOR_FACTURAS || '').toLowerCase();
+  if (pref === 'claude' && ant) return claude;
+  if (oaiVar) return openai(oaiVar, limpia(env[oaiVar]));
+  // Una llave de OpenAI puesta por error en ANTHROPIC_API_KEY también sirve.
+  if (ant && /^sk-/.test(ant) && !/^sk-ant-/.test(ant)) return openai('ANTHROPIC_API_KEY', ant);
+  return ant ? claude : null;
+}
+
+/** El texto que devuelve la API de Respuestas de OpenAI. */
+const textoOpenai = (j) => (typeof j?.output_text === 'string' && j.output_text)
+  || (j?.output || []).filter((o) => o.type === 'message').flatMap((o) => o.content || [])
+    .filter((c) => c.type === 'output_text').map((c) => c.text).join('');
+
 /**
  * POST { destino: 'compra' | 'gasto', archivos: [{ tipo, datos (base64) }] }. Compras: administradores; gastos: cualquier usuario del POS.
  * Responde con una corriente (espacios mientras Claude lee, luego el JSON) para no pasar el límite de 10 s.
@@ -129,8 +153,9 @@ export function crearHandlerLeerFactura({ env, createClient, fetchImpl = fetch }
     const url = env.SUPABASE_URL || env.VITE_SUPABASE_URL;
     const publica = env.SUPABASE_PUBLISHABLE_KEY || env.VITE_SUPABASE_PUBLISHABLE_KEY || env.VITE_SUPABASE_ANON_KEY;
     if (!url || !publica) return json(500, { error: 'Faltan VITE_SUPABASE_URL y VITE_SUPABASE_PUBLISHABLE_KEY en Netlify.' });
-    if (!env.ANTHROPIC_API_KEY) {
-      return json(501, { error: 'La lectura de facturas con foto no está activada: falta ANTHROPIC_API_KEY en Netlify.' });
+    const lector = elegirLector(env);
+    if (!lector) {
+      return json(501, { error: 'La lectura de facturas con foto no está activada: falta CHATGPT_API_KEY (o ANTHROPIC_API_KEY) en Netlify.' });
     }
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') || '')?.[1] || '';
     if (!token) return json(401, { error: 'Vuelve a ingresar al POS.' });
@@ -162,41 +187,83 @@ export function crearHandlerLeerFactura({ env, createClient, fetchImpl = fetch }
       .slice(0, 400)
       .map((p) => ({ codigo: p.codigo, nombre: p.nombre }));
 
-    const contenido = [
-      ...archivos.map((a) => (a.tipo === 'application/pdf'
-        ? { type: 'document', source: { type: 'base64', media_type: a.tipo, data: a.datos } }
-        : { type: 'image', source: { type: 'base64', media_type: a.tipo, data: a.datos } })),
-      { type: 'text', text: 'Lee esta factura y entrega sus datos con la herramienta registrar_factura.' },
-    ];
-    const pedido = {
-      model: env.ANTHROPIC_MODEL || MODELO,
-      max_tokens: 8000,
-      system: instrucciones(productos),
-      tools: [{ name: 'registrar_factura', description: 'Datos leídos de la factura.', input_schema: ESQUEMA }],
-      tool_choice: { type: 'tool', name: 'registrar_factura' },
-      messages: [{ role: 'user', content: contenido }],
-    };
     const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+    const sistema = instrucciones(productos);
+    const pide = 'Lee esta factura y entrega sus datos en el formato pedido.';
+
+    // Cada servicio: { url, headers, body } y cómo sacar los datos leídos de su respuesta.
+    const servicio = lector.proveedor === 'openai' ? {
+      url: 'https://api.openai.com/v1/responses',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${lector.llave}` },
+      body: {
+        model: lector.modelo,
+        ...(/^(gpt-[5-9]|o\d)/.test(lector.modelo) ? { reasoning: { effort: 'low' } } : {}),
+        max_output_tokens: 8000,
+        store: false,
+        instructions: sistema,
+        input: [{
+          role: 'user',
+          content: [
+            ...archivos.map((a, i) => (a.tipo === 'application/pdf'
+              ? { type: 'input_file', filename: `factura-${i + 1}.pdf`, file_data: `data:application/pdf;base64,${a.datos}` }
+              : { type: 'input_image', image_url: `data:${a.tipo};base64,${a.datos}`, detail: 'high' })),
+            { type: 'input_text', text: pide },
+          ],
+        }],
+        text: { format: { type: 'json_schema', name: 'registrar_factura', schema: ESQUEMA, strict: false } },
+      },
+      datos: (j) => { try { return JSON.parse(textoOpenai(j)); } catch { return null; } },
+      error: (r, j) => {
+        const m = `${j?.error?.code || ''} ${j?.error?.type || ''} ${j?.error?.message || ''}`;
+        if (r.status === 401) return `La llave ${lector.variable} de Netlify no es válida.`;
+        if (/insufficient_quota|billing|quota/i.test(m)) return 'La cuenta de OpenAI no tiene saldo para leer facturas (se recarga en platform.openai.com → Billing).';
+        if (r.status === 429 || r.status >= 500) return 'El servicio de lectura está ocupado. Intenta de nuevo en un momento.';
+        if (/model/i.test(m) && r.status === 404) return `El modelo ${lector.modelo} no está disponible para esta llave.`;
+        return null;
+      },
+    } : {
+      url: 'https://api.anthropic.com/v1/messages',
+      headers: { 'content-type': 'application/json', 'x-api-key': lector.llave, 'anthropic-version': '2023-06-01' },
+      body: {
+        model: lector.modelo,
+        max_tokens: 8000,
+        system: sistema,
+        tools: [{ name: 'registrar_factura', description: 'Datos leídos de la factura.', input_schema: ESQUEMA }],
+        tool_choice: { type: 'tool', name: 'registrar_factura' },
+        messages: [{
+          role: 'user',
+          content: [
+            ...archivos.map((a) => (a.tipo === 'application/pdf'
+              ? { type: 'document', source: { type: 'base64', media_type: a.tipo, data: a.datos } }
+              : { type: 'image', source: { type: 'base64', media_type: a.tipo, data: a.datos } })),
+            { type: 'text', text: 'Lee esta factura y entrega sus datos con la herramienta registrar_factura.' },
+          ],
+        }],
+      },
+      datos: (j) => (j.content || []).find((c) => c.type === 'tool_use' && c.name === 'registrar_factura')?.input || null,
+      error: (r, j) => {
+        if (r.status === 401) return `La llave ${lector.variable} de Netlify no es válida.`;
+        if (r.status === 429 || r.status === 529) return 'El servicio de lectura está ocupado. Intenta de nuevo en un momento.';
+        if (r.status === 400 && /credit|billing/i.test(j?.error?.message || '')) return 'La cuenta de Anthropic no tiene saldo para leer facturas.';
+        return null;
+      },
+    };
 
     const leer = async () => {
       const ctrl = new AbortController();
       const reloj = setTimeout(() => ctrl.abort(), 55_000);
       try {
-        const r = await fetchImpl('https://api.anthropic.com/v1/messages', {
-          method: 'POST', signal: ctrl.signal,
-          headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-          body: JSON.stringify(pedido),
+        const r = await fetchImpl(servicio.url, {
+          method: 'POST', signal: ctrl.signal, headers: servicio.headers, body: JSON.stringify(servicio.body),
         });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) {
-          if (r.status === 401) return { error: 'La llave ANTHROPIC_API_KEY de Netlify no es válida.' };
-          if (r.status === 429 || r.status === 529) return { error: 'El servicio de lectura está ocupado. Intenta de nuevo en un momento.' };
-          if (r.status === 400 && /credit|billing/i.test(j?.error?.message || '')) return { error: 'La cuenta de Anthropic no tiene saldo para leer facturas.' };
-          return { error: 'No se pudo leer la factura. Intenta con otra foto.' };
+          console.error('leer-factura', lector.proveedor, r.status, j?.error?.code || j?.error?.type || '', (j?.error?.message || '').slice(0, 200));
+          return { error: servicio.error(r, j) || 'No se pudo leer la factura. Intenta con otra foto.' };
         }
-        const uso = (j.content || []).find((c) => c.type === 'tool_use' && c.name === 'registrar_factura');
-        if (!uso) return { error: 'No se pudo leer la factura. Intenta con otra foto.' };
-        const factura = normalizarFactura(uso.input, productos, hoy);
+        const datos = servicio.datos(j);
+        if (!datos || typeof datos !== 'object') return { error: 'No se pudo leer la factura. Intenta con otra foto.' };
+        const factura = normalizarFactura(datos, productos, hoy);
         if (!factura.legible) return { error: factura.observaciones || 'No parece una factura o no se lee bien. Toma la foto más de frente y con buena luz.' };
         return { factura };
       } catch (e) {

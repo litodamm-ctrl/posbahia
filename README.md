@@ -106,12 +106,21 @@ Para cancelar una pre-cuenta que no se va a pagar: **Cancelar cuenta** y escribe
 ## Ventas sin internet
 
 Si se cae el internet, la app sigue abriendo (queda guardada en el equipo) y **Venta** pasa a modo sin conexión:
-cuentas y ventas rápidas con el catálogo guardado, cobro con un medio de pago, pre-cuenta y comprobante con número
-propio del equipo (`SC-XXX-0001`). Las cuentas abiertas de antes se ven y se les puede sumar consumo. Al volver la
-conexión todo se sube solo a la caja abierta (`bpos_venta_sin_conexion`, sin duplicar): las cobradas quedan como
-ventas cerradas con su hora real y las sin cobrar se suman a la cuenta del mismo nombre. Las demás pestañas esperan
-a que vuelva la conexión. Para que funcione, el equipo debe haber abierto el POS con internet al menos una vez y no
-cerrar sesión ni borrar los datos del navegador. Las canchas y el pago mixto se registran con internet.
+
+- **Las pre-cuentas abiertas siguen ahí** con sus productos, abonos y propina, como estaban al caer el internet. Se les
+  suma consumo (lo que ya tenían no se cambia sin conexión), se imprime la pre-cuenta y se **cobran y cierran** con un
+  medio o **pago mixto**. También se abren cuentas y ventas rápidas nuevas con el catálogo guardado.
+- El comprobante lleva un número propio del equipo (`SC-XXX-0001`).
+- **Factura electrónica**: igual que con internet, apagada por defecto, siempre con datáfono y prendida a mano si el
+  cliente la pide (con su cédula/NIT y correo). Se emite sola cuando vuelve el internet.
+- **Al volver la conexión** todo se sube solo a la caja abierta (`bpos_venta_sin_conexion`, sin duplicar): la misma
+  pre-cuenta se cierra con lo que tenía más lo agregado, con su hora real, y descuenta inventario.
+- **Si la cuenta cambió en otro equipo** mientras tanto: si le sumaron consumo, se registra lo cobrado y queda abierta
+  con el resto (aviso); si ya la habían cerrado o cobrado, queda «por revisar» y un administrador decide
+  **Registrar como venta aparte** o **Descartar**. Nunca se cobra dos veces.
+
+Las demás pestañas esperan a que vuelva la conexión. Para que funcione, el equipo debe haber abierto el POS con
+internet al menos una vez y no cerrar sesión ni borrar los datos del navegador. Las canchas se registran con internet.
 
 ## Gastos de caja y nómina desde Excel
 
@@ -123,13 +132,15 @@ cerrar sesión ni borrar los datos del navegador. Las canchas y el pago mixto se
 
 ## Lectura de facturas con foto
 
-Usa la API de Claude (Anthropic) desde la función de Netlify `leer-factura`; la llave nunca llega al navegador.
+La función de Netlify `leer-factura` lee la foto con IA; la llave nunca llega al navegador. Sirve cualquiera de las dos:
 
-1. En [console.anthropic.com](https://console.anthropic.com) → **API Keys** → crea una llave (y carga saldo en Billing).
-2. En Netlify → **Project configuration → Environment variables**: agrega `ANTHROPIC_API_KEY` (márcala como secreta). Opcional: `ANTHROPIC_MODEL` (por defecto `claude-sonnet-5-5`).
-3. **Deploys → Trigger deploy**.
+- **ChatGPT (OpenAI):** variable `CHATGPT_API_KEY` (u `OPENAI_API_KEY`), llave de [platform.openai.com](https://platform.openai.com) → API keys,
+  con saldo en Billing (la suscripción de ChatGPT Plus no sirve para la API). Opcional: `OPENAI_MODEL` (por defecto `gpt-6.1-terra`).
+- **Claude (Anthropic):** variable `ANTHROPIC_API_KEY`, llave de [console.anthropic.com](https://console.anthropic.com). Opcional: `ANTHROPIC_MODEL`
+  (por defecto `claude-sonnet-5-5`).
 
-Solo los administradores pueden usarla. Cada factura cuesta unos pocos centavos de dólar.
+Si están las dos se usa la de ChatGPT; `LECTOR_FACTURAS=claude` lo cambia. Márcalas como secretas y haz **Deploys → Trigger deploy**.
+Compras: solo administradores; gastos de caja: también los cajeros. Cada factura cuesta unos pocos centavos de dólar.
 
 ## Facturación electrónica (Siigo)
 
@@ -137,11 +148,11 @@ Solo los administradores pueden usarla. Cada factura cuesta unos pocos centavos 
 
 1. En Siigo Nube → **Alianzas → Mi credencial API**: crea la aplicación (tipo desarrollo propio) y copia el **usuario API**, la **access key** y el **Partner-Id**.
 2. En Netlify (variables secretas): `SIIGO_USERNAME`, `SIIGO_ACCESS_KEY`, `SIIGO_PARTNER_ID` y `SUPABASE_SECRET_KEY`. Vuelve a publicar.
-3. En el POS → **Ajustes → Facturación electrónica**: **Conectar con Siigo**, elige tipo de documento (factura de venta electrónica), vendedor, el impuesto de Siigo para el INC 8 % y el medio de pago de Siigo para cada uno del POS. Pon los códigos de producto de Siigo (por producto en Inventario, por área o uno genérico). **Guardar**.
+3. En el POS → **Ajustes → Facturación electrónica**: **Conectar con Siigo**, elige tipo de documento (factura de venta electrónica), vendedor, el impuesto de Siigo para el INC 8 % y el medio de pago de Siigo para cada uno del POS (**Efectivo y Datáfono son obligatorios**: el datáfono siempre factura). Pon los códigos de producto de Siigo (por producto en Inventario, por área o uno genérico). **Guardar**. Mientras falte algo, la pantalla dice exactamente qué.
 4. Prende el interruptor. Recomendado: primero desmarca «Enviar a la DIAN al crearla», cierra una cuenta de prueba, revísala en Siigo y luego vuelve a marcarlo.
 
 **Cómo funciona:**
-- Cada cuenta va sin factura electrónica por defecto. Se factura electrónicamente cuando el cliente la pide (interruptor en la pre-cuenta o al cobrar) y siempre que haya un pago con datáfono.
+- Cada cuenta va sin factura electrónica por defecto. Se factura electrónicamente cuando el cliente la pide (interruptor en la pre-cuenta o al cobrar) y siempre que haya un pago con datáfono (ahí el interruptor queda prendido y bloqueado). Lo mismo en las ventas sin internet: la factura sale al volver la conexión.
 - Al **Facturar electrónicamente y cerrar**, el POS crea la factura en Siigo (con una clave de idempotencia, así un reintento nunca la duplica) y la envía a la DIAN; el comprobante impreso lleva el número y el CUFE.
 - Sin cédula/NIT va a consumidor final (`222222222222`). Con documento, si el cliente no existe en Siigo se crea; con correo, Siigo le envía la factura.
 - La propina no se factura (no es ingreso del negocio); los descuentos se reparten en las líneas.

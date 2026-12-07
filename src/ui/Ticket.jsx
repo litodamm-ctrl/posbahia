@@ -124,8 +124,8 @@ export function TicketCuenta({ cuenta, negocio, tipo, papel, propinaPct, consumi
       )}
       {cuenta.fe_cufe && <div className="cufe">CUFE: {cuenta.fe_cufe}</div>}
       {!cuenta.fe_numero && cuenta.ref_factura && <D k="Factura Siigo" v={cuenta.ref_factura} />}
-      {cerrada && !cuenta.fe_numero && ['pendiente', 'enviando', 'error', 'rechazada'].includes(cuenta.fe_estado) && (
-        <div className="c peq">Factura electrónica en trámite.</div>
+      {cerrada && !cuenta.fe_numero && (['pendiente', 'enviando', 'error', 'rechazada'].includes(cuenta.fe_estado) || cuenta.fe_sin_conexion) && (
+        <div className="c peq">{cuenta.fe_sin_conexion ? 'Factura electrónica: se emite cuando vuelva el internet.' : 'Factura electrónica en trámite.'}</div>
       )}
       <div className="c pie">
         {!cerrada ? 'Pre-cuenta: no es documento de pago.'

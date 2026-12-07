@@ -238,16 +238,28 @@ function Pos({ backend, onSalir }) {
   }, [refrescar, marcarSinConexion]);
 
   // Al volver la conexión se suben las ventas hechas sin internet (las que quedaron con error esperan «Reintentar»).
-  const porSubir = cola.cuentas.filter((c) => !c.error && (c.cobrada || c.items.length > 0)).length;
+  const porSubir = cola.cuentas.filter((c) => !c.error && !c.conflicto && (c.cobrada || c.items.length > 0)).length;
   const subirPendientes = useCallback(async () => {
     setSubiendo(true);
     try {
       const r = await subirCola((p) => backend.rpc('bpos_venta_sin_conexion', { p }));
       setColaEstado(leerCola());
-      if (r.subidas) avisar(`Se subieron ${r.subidas} venta${r.subidas === 1 ? '' : 's'} hecha${r.subidas === 1 ? '' : 's'} sin conexión`);
-      if (r.errores) avisar(`${r.errores} venta${r.errores === 1 ? '' : 's'} sin conexión no se pudo subir: revísala en Venta.`, 'error');
+      if (r.subidas) avisar(`Se subieron ${r.subidas} cuenta${r.subidas === 1 ? '' : 's'} hecha${r.subidas === 1 ? '' : 's'} sin conexión`);
+      for (const x of r.abiertas || []) avisar(`«${x.nombre}» quedó abierta con ${new Intl.NumberFormat('es-CO').format(x.saldo)} pesos por cobrar: en otro equipo le sumaron consumo.`, 'error');
+      if (r.conflictos) avisar(`${r.conflictos} cuenta${r.conflictos === 1 ? '' : 's'} sin conexión cambió en otro equipo: un administrador debe revisarla en Venta.`, 'error');
+      if (r.errores) avisar(`${r.errores} cuenta${r.errores === 1 ? '' : 's'} sin conexión no se pudo subir: revísala en Venta.`, 'error');
       if (r.sinConexion) marcarSinConexion(true);
       if (r.espera) avisar(`Ventas sin conexión por subir: ${r.espera}`, 'error');
+      // Factura electrónica de lo cobrado sin conexión (pidió factura o pagó con datáfono): se emite ahora.
+      let fe = 0;
+      for (const id of r.facturar || []) {
+        try {
+          const x = await backend.facturacion({ accion: 'enviar', cuenta_id: id });
+          if (['aceptada', 'enviada'].includes(x.cuenta?.fe_estado)) fe += 1;
+        } catch { /* queda pendiente en Caja para reintentar */ }
+      }
+      if (fe) avisar(`${fe} factura${fe === 1 ? '' : 's'} electrónica${fe === 1 ? '' : 's'} de ventas sin conexión emitida${fe === 1 ? '' : 's'}`);
+      if ((r.facturar || []).length > fe) avisar(`${r.facturar.length - fe} factura${r.facturar.length - fe === 1 ? '' : 's'} electrónica${r.facturar.length - fe === 1 ? '' : 's'} de ventas sin conexión quedó pendiente: reintenta desde Caja.`, 'error');
       if (r.subidas) refrescar().catch(() => {});
     } finally { setSubiendo(false); }
   }, [backend, avisar, refrescar, marcarSinConexion]);

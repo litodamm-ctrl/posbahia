@@ -420,3 +420,5 @@ tr.inactivo td { opacity: .5; }
 .sin-red-pill.subiendo { background: #fde7b0; }
 .aviso-sin-red { background: #fff4dc; border: 1px solid #f1cf86; border-radius: 12px; padding: 12px 14px; line-height: 1.45; }
 .aviso-sin-red .peq { margin-top: 4px; }
+.linea.fija { background: #f7f5ef; }
+.linea.fija .nom { font-weight: 500; }

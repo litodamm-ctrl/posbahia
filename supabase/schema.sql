@@ -1856,8 +1856,9 @@ begin
     if jsonb_typeof(p_valor) <> 'object' then raise exception 'Configuración de facturación inválida.'; end if;
     if coalesce((p_valor->>'activa')::boolean, false)
        and (coalesce(p_valor->>'documento_id', '') = '' or coalesce(p_valor->>'vendedor_id', '') = ''
-            or coalesce(p_valor #>> '{pagos,efectivo}', '') = '') then
-      raise exception 'Para encender la facturación electrónica elige el tipo de documento, el vendedor y al menos el medio de pago Efectivo.';
+            or coalesce(p_valor #>> '{pagos,efectivo}', '') = '' or coalesce(p_valor #>> '{pagos,tarjeta}', '') = '') then
+      -- El pago con datáfono siempre sale con factura electrónica: su medio de pago en el proveedor es obligatorio.
+      raise exception 'Para encender la facturación electrónica elige el tipo de documento, el vendedor y los medios de pago Efectivo y Datáfono.';
     end if;
   end if;
   if p_clave = 'impuestos' and jsonb_typeof(p_valor) <> 'object' then raise exception 'Configuración de impuestos inválida.'; end if;
@@ -2824,11 +2825,14 @@ end $$;
 
 -- ---------------------------------------------------------------------
 -- Ventas sin conexión: el equipo las sube al volver el internet.
--- p: { id, numero_local, nombre, hecha_en, hecha_por, cobrada, propina,
---      pago: { metodo, monto, recibido, referencia }, items: [{ producto_id, nombre, precio, cantidad }] }
--- Cobrada: se crea la cuenta, se cobra y se cierra en la caja abierta (inventario y consecutivo como
--- cualquier venta). Sin cobrar: los productos se suman a la cuenta abierta de ese nombre, o se abre una.
--- Subir dos veces la misma venta no la duplica.
+-- p: { id, numero_local, nombre, hecha_en, hecha_por, cobrada, propina, cuenta_id, aparte,
+--      pagos: [{ metodo, monto, recibido, referencia }] (o pago: {…} de un solo medio),
+--      items: [{ producto_id, nombre, precio, cantidad }] }
+-- Con cuenta_id (pre-cuenta que ya estaba abierta): se le suman los productos nuevos y, si se cobró,
+-- se registran los pagos y se cierra. Si en otro equipo la cerraron o le cambiaron el saldo, la venta
+-- queda en el equipo como «Conflicto» para que el administrador decida (aparte = registrarla aparte).
+-- Sin cuenta_id: cobrada = venta nueva cerrada en la caja; sin cobrar = se suma a la cuenta abierta
+-- de ese nombre (o se abre). Subir dos veces la misma venta no la duplica.
 -- ---------------------------------------------------------------------
 create or replace function public.bpos_venta_sin_conexion(p jsonb)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
@@ -2838,6 +2842,11 @@ declare
   v_id uuid;
   v_ya uuid;
   v_cobrada boolean := coalesce((p->>'cobrada')::boolean, false);
+  v_aparte boolean := coalesce((p->>'aparte')::boolean, false);
+  v_srv uuid;
+  v_existente boolean := false;
+  v_quedo boolean := false;
+  c public.bpos_cuentas;
   v_nombre text := left(regexp_replace(btrim(coalesce(p->>'nombre', '')), '\s+', ' ', 'g'), 80);
   v_base text;
   v_n int := 1;
@@ -2847,20 +2856,25 @@ declare
   v_abierta timestamptz;
   v_cuenta uuid;
   v_nota text;
-  v_metodo text := coalesce(p->'pago'->>'metodo', '');
+  v_pagos jsonb := '[]'::jsonb;
+  v_total_pagos bigint := 0;
+  v_efectivo int := 0;
   v_monto bigint;
   v_recibido bigint;
-  v_propina bigint := 0;
+  v_propina bigint;
   v_saldo bigint;
   v_prod public.bpos_productos;
   v_items int := 0;
   x jsonb;
   v_precio bigint;
   v_cant numeric;
-  r jsonb;
+  v_fe boolean;
 begin
   begin
     v_id := (p->>'id')::uuid;
+    v_srv := nullif(p->>'cuenta_id', '')::uuid;
+    -- Factura electrónica: null = como estaba la pre-cuenta (apagada por defecto); con datáfono va siempre.
+    v_fe := nullif(p->>'fe', '')::boolean;
   exception when others then v_id := null;
   end;
   if v_id is null then raise exception 'Venta sin conexión inválida.'; end if;
@@ -2870,10 +2884,35 @@ begin
     return jsonb_build_object('ya_estaba', true, 'cuenta', public.bpos__cuenta_json(v_ya));
   end if;
   if v_caja is null then raise exception 'Abre la caja para subir las ventas hechas sin conexión.'; end if;
-  if jsonb_typeof(p->'items') is distinct from 'array' or jsonb_array_length(p->'items') = 0 then
+  if v_aparte then v_srv := null; end if;
+  if jsonb_typeof(p->'items') is distinct from 'array' then raise exception 'La venta sin conexión no tiene productos.'; end if;
+  if jsonb_array_length(p->'items') = 0 and not (v_srv is not null and v_cobrada) then
     raise exception 'La venta sin conexión no tiene productos.';
   end if;
   if jsonb_array_length(p->'items') > 200 then raise exception 'Demasiados productos en una venta.'; end if;
+
+  -- Pagos: se revisan todos antes de tocar nada
+  if v_cobrada then
+    v_pagos := case when jsonb_typeof(p->'pagos') = 'array' then p->'pagos'
+                    when jsonb_typeof(p->'pago') = 'object' then jsonb_build_array(p->'pago')
+                    else '[]'::jsonb end;
+    if jsonb_array_length(v_pagos) > 8 then raise exception 'Máximo 8 pagos a la vez.'; end if;
+    for x in select value from jsonb_array_elements(v_pagos) loop
+      if coalesce(x->>'metodo', '') not in ('efectivo', 'tarjeta', 'transferencia', 'nequi', 'daviplata', 'otro') then
+        raise exception 'Medio de pago no válido.';
+      end if;
+      begin
+        v_monto := (x->>'monto')::bigint;
+        v_recibido := nullif(x->>'recibido', '')::bigint;
+      exception when others then v_monto := null;
+      end;
+      if v_monto is null or v_monto <= 0 then raise exception 'Cada pago debe tener un valor.'; end if;
+      v_total_pagos := v_total_pagos + v_monto;
+      if x->>'metodo' = 'efectivo' then v_efectivo := v_efectivo + 1; end if;
+    end loop;
+    if v_efectivo > 1 then raise exception 'Junta todo el efectivo en un solo pago.'; end if;
+  end if;
+
   begin
     v_hecha := (p->>'hecha_en')::timestamptz;
   exception when others then v_hecha := null;
@@ -2885,24 +2924,37 @@ begin
             || ' · ' || to_char(v_hecha at time zone 'America/Bogota', 'DD/MM HH24:MI')
             || case when v_por <> '' then ' · ' || v_por else '' end;
 
-  if v_cobrada then
-    if v_metodo not in ('efectivo', 'tarjeta', 'transferencia', 'nequi', 'daviplata', 'otro') then
-      raise exception 'Medio de pago no válido.';
+  -- Pre-cuenta que ya estaba abierta antes de quedar sin internet
+  if v_srv is not null then
+    select * into c from public.bpos_cuentas where id = v_srv for update;
+    if found and c.estado = 'abierta' then
+      v_cuenta := c.id;
+      v_nombre := c.nombre;
+      v_existente := true;
+    elsif v_cobrada then
+      raise exception 'Conflicto: la cuenta «%» ya no estaba abierta al volver la conexión (la cerraron o anularon en otro equipo).',
+        coalesce(c.nombre, nullif(v_nombre, ''), 'sin nombre');
     end if;
-    if v_nombre = '' then v_nombre := 'Venta sin conexión'; end if;
-    v_base := v_nombre;
-    while exists (select 1 from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre)) loop
-      v_n := v_n + 1;
-      v_nombre := left(v_base, 60) || ' · sin conexión' || case when v_n > 2 then ' ' || (v_n - 1) else '' end;
-    end loop;
-  else
-    if v_nombre = '' then raise exception 'La cuenta sin conexión no tiene nombre.'; end if;
-    select id into v_cuenta from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre) for update;
+    -- Sin cobrar y ya cerrada: lo agregado va a una cuenta abierta con su nombre (abajo).
   end if;
+
   if v_cuenta is null then
-    insert into public.bpos_cuentas (nombre, notas, abierta_por, abierta_en)
-    values (v_nombre, v_nota, v_uid, v_hecha) returning id into v_cuenta;
-    perform public.bpos__aud(v_uid, 'abrir_cuenta', v_cuenta, jsonb_build_object('nombre', v_nombre, 'sin_conexion', v_num));
+    if v_cobrada then
+      if v_nombre = '' then v_nombre := 'Venta sin conexión'; end if;
+      v_base := v_nombre;
+      while exists (select 1 from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre)) loop
+        v_n := v_n + 1;
+        v_nombre := left(v_base, 60) || ' · sin conexión' || case when v_n > 2 then ' ' || (v_n - 1) else '' end;
+      end loop;
+    else
+      if v_nombre = '' then raise exception 'La cuenta sin conexión no tiene nombre.'; end if;
+      select id into v_cuenta from public.bpos_cuentas where estado = 'abierta' and lower(btrim(nombre)) = lower(v_nombre) for update;
+    end if;
+    if v_cuenta is null then
+      insert into public.bpos_cuentas (nombre, notas, abierta_por, abierta_en)
+      values (v_nombre, v_nota, v_uid, v_hecha) returning id into v_cuenta;
+      perform public.bpos__aud(v_uid, 'abrir_cuenta', v_cuenta, jsonb_build_object('nombre', v_nombre, 'sin_conexion', v_num));
+    end if;
   end if;
 
   for x in select value from jsonb_array_elements(p->'items') loop
@@ -2922,38 +2974,62 @@ begin
     insert into public.bpos_items (cuenta_id, producto_id, nombre, precio, cantidad, impuesto, impuesto_pct, nota, creado_por, creado_en)
     values (v_cuenta, v_prod.id, left(coalesce(nullif(btrim(x->>'nombre'), ''), v_prod.nombre, 'Producto'), 120), v_precio, v_cant,
             coalesce(v_prod.impuesto, 'INC'), coalesce(v_prod.impuesto_pct, 8),
-            case when v_cobrada then null else 'Sin conexión' || case when v_num <> '' then ' ' || v_num else '' end end,
+            case when v_cobrada and not v_existente then null else 'Sin conexión' || case when v_num <> '' then ' ' || v_num else '' end end,
             v_uid, v_hecha);
     v_items := v_items + 1;
   end loop;
 
   if v_cobrada then
-    begin
-      v_propina := coalesce(nullif(p->>'propina', '')::bigint, 0);
-    exception when others then v_propina := -1;
-    end;
-    if v_propina < 0 then raise exception 'Propina inválida.'; end if;
-    if v_propina > 0 then perform public.bpos_propina(v_cuenta, v_propina); end if;
-    select saldo into v_saldo from public.bpos__totales(v_cuenta);
-    begin
-      v_monto := (p->'pago'->>'monto')::bigint;
-      v_recibido := nullif(p->'pago'->>'recibido', '')::bigint;
-    exception when others then v_monto := null;
-    end;
-    if v_monto is distinct from v_saldo then
-      raise exception 'El cobro sin conexión (%) no coincide con el total (%).', public.bpos__pesos(coalesce(v_monto, 0)), public.bpos__pesos(v_saldo);
+    if p->>'propina' is not null then
+      begin
+        v_propina := (p->>'propina')::bigint;
+      exception when others then v_propina := -1;
+      end;
+      if v_propina < 0 then raise exception 'Propina inválida.'; end if;
+      if v_propina is distinct from (select propina from public.bpos_cuentas where id = v_cuenta) then
+        perform public.bpos_propina(v_cuenta, v_propina);
+      end if;
     end if;
-    perform public.bpos_pagar(v_cuenta, v_metodo, v_saldo, greatest(coalesce(v_recibido, v_saldo), v_saldo), nullif(p->'pago'->>'referencia', ''));
-    perform public.bpos_cerrar_cuenta(v_cuenta);
-    update public.bpos_cuentas set cerrada_en = v_hecha, notas = left(v_nota, 300) where id = v_cuenta;
-    update public.bpos_pagos set creado_en = v_hecha where cuenta_id = v_cuenta;
+    select saldo into v_saldo from public.bpos__totales(v_cuenta);
+    if v_existente then
+      if v_total_pagos > v_saldo then
+        raise exception 'Conflicto: «%» cambió en otro equipo mientras este estaba sin conexión: debía % y se cobró %.',
+          v_nombre, public.bpos__pesos(v_saldo), public.bpos__pesos(v_total_pagos);
+      end if;
+    elsif v_total_pagos is distinct from v_saldo then
+      raise exception 'El cobro sin conexión (%) no coincide con el total (%).', public.bpos__pesos(v_total_pagos), public.bpos__pesos(v_saldo);
+    end if;
+    for x in select value from jsonb_array_elements(v_pagos) loop
+      v_monto := (x->>'monto')::bigint;
+      v_recibido := nullif(x->>'recibido', '')::bigint;
+      perform public.bpos_pagar(v_cuenta, x->>'metodo', v_monto,
+        case when x->>'metodo' = 'efectivo' then greatest(coalesce(v_recibido, v_monto), v_monto) end,
+        nullif(btrim(coalesce(x->>'referencia', '')), ''));
+    end loop;
+    if v_total_pagos = v_saldo then
+      perform public.bpos_cerrar_cuenta(v_cuenta,
+        p_cliente_nombre => nullif(left(btrim(coalesce(p->>'cliente_nombre', '')), 120), ''),
+        p_cliente_doc => nullif(left(btrim(coalesce(p->>'cliente_doc', '')), 30), ''),
+        p_cliente_email => nullif(left(btrim(coalesce(p->>'cliente_email', '')), 120), ''),
+        p_fe => v_fe);
+      update public.bpos_cuentas set cerrada_en = greatest(v_hecha, abierta_en) where id = v_cuenta;
+    else
+      -- En otro equipo le sumaron consumo: se registra lo cobrado y la cuenta sigue abierta con el resto.
+      v_quedo := true;
+      if v_fe then update public.bpos_cuentas set fe_solicitada = true where id = v_cuenta; end if;
+    end if;
+    if not v_existente then update public.bpos_cuentas set notas = left(v_nota, 300) where id = v_cuenta; end if;
+    update public.bpos_pagos set creado_en = greatest(v_hecha, (select abierta_en from public.bpos_cuentas where id = v_cuenta))
+     where cuenta_id = v_cuenta and creado_en = now() and not anulado;
   end if;
 
   insert into public.bpos_sin_conexion (id, cuenta_id, numero_local, hecha_en, hecha_por, datos, subida_por)
   values (v_id, v_cuenta, nullif(v_num, ''), v_hecha, nullif(v_por, ''), p, v_uid);
   perform public.bpos__aud(v_uid, 'venta_sin_conexion', v_cuenta,
-    jsonb_build_object('numero_local', v_num, 'cobrada', v_cobrada, 'productos', v_items, 'hecha_por', v_por));
-  return jsonb_build_object('ya_estaba', false, 'cuenta', public.bpos__cuenta_json(v_cuenta));
+    jsonb_build_object('numero_local', v_num, 'cobrada', v_cobrada, 'productos', v_items, 'hecha_por', v_por,
+                       'cuenta_existente', v_existente, 'aparte', v_aparte, 'quedo_abierta', v_quedo, 'cobrado', v_total_pagos));
+  return jsonb_build_object('ya_estaba', false, 'existente', v_existente, 'quedo_abierta', v_quedo,
+                            'cuenta', public.bpos__cuenta_json(v_cuenta));
 end $$;
 
 -- ---------------------------------------------------------------------

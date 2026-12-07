@@ -457,6 +457,8 @@ test('facturación electrónica: interruptor, cola de envío y resultado', async
   assert.equal(apagada.cliente_email, 'juan@correo.com');
 
   const cfg = { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 5636 }, impuestos: { 'INC 8': 7081 } };
+  await rechaza(rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: cfg }), /Datáfono/);
+  cfg.pagos.tarjeta = 5637;
   await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: cfg });
   await comoUsuario(CAJERO.id);
   const c = await vender('Juan Pérez', true);
@@ -1170,4 +1172,113 @@ test('ventas sin conexión: cobradas se cierran en la caja, sin cobrar se suman 
   r = await rpc('bpos_venta_sin_conexion', { p: { ...venta, id: id(), nombre: '', hecha_en: '2020-01-01T00:00:00Z', propina: 0, pago: { metodo: 'tarjeta', monto: 24000 } } });
   assert.equal(r.cuenta.nombre, 'Venta sin conexión');
   assert.ok(Date.now() - new Date(r.cuenta.cerrada_en).getTime() < 60000);
+});
+
+test('sin conexión: las pre-cuentas abiertas se cierran con lo que tenían y lo agregado, y avisan si cambiaron en otro equipo', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const cerv = cat.productos.find((p) => p.codigo === 'BAR-001');
+  await rpc('bpos_entrada_stock', { p_producto: cerv.id, p_cantidad: 50, p_costo: 3500, p_motivo: 'Compra' });
+  await comoUsuario(CAJERO.id);
+  await rpc('bpos_abrir_turno', { p_base: 50000 });
+  const id = () => crypto.randomUUID();
+  const precio = Number(cerv.precio);
+  const nueva = (q = 1) => ({ producto_id: cerv.id, nombre: cerv.nombre, precio, cantidad: q });
+  const sc = (c, extra) => ({ id: id(), numero_local: 'SC-ZZ9-0001', nombre: c.nombre, cuenta_id: c.id, hecha_en: new Date().toISOString(), hecha_por: 'Tania', ...extra });
+
+  // 1. Mesa 7 tenía 2 cervezas; sin conexión le suman 1 y la cobran mixto
+  const m7 = await cuentaCon(rpc, 'Mesa 7', [['BAR-001', 2]]);
+  const debe7 = m7.total + precio;
+  let r = await rpc('bpos_venta_sin_conexion', { p: sc(m7, { cobrada: true, propina: null, items: [nueva()],
+    pagos: [{ metodo: 'efectivo', monto: debe7 - 10000, recibido: debe7 - 10000 }, { metodo: 'nequi', monto: 10000, referencia: '1234' }] }) });
+  assert.equal(r.existente, true);
+  assert.equal(r.quedo_abierta, false);
+  assert.equal(r.cuenta.id, m7.id, 'se cierra la misma pre-cuenta');
+  assert.equal(r.cuenta.estado, 'pagada');
+  assert.equal(r.cuenta.nombre, 'Mesa 7');
+  assert.equal(r.cuenta.total, debe7);
+  assert.deepEqual(r.cuenta.items.map((i) => [Number(i.cantidad), i.nota || null]), [[2, null], [1, 'Sin conexión SC-ZZ9-0001']]);
+  assert.deepEqual(r.cuenta.pagos.map((p) => p.metodo).sort(), ['efectivo', 'nequi']);
+  assert.equal(r.cuenta.fe_estado, 'no_aplica');
+  assert.equal(Number((await rpc('bpos_catalogo')).productos.find((p) => p.codigo === 'BAR-001').stock), 47);
+
+  // 2. Solo se cobró (sin agregar nada) y ya tenía un abono hecho antes de caer el internet
+  let m6 = await cuentaCon(rpc, 'Mesa 6', [['BAR-001', 3]]);
+  m6 = await rpc('bpos_pagar', { p_cuenta: m6.id, p_metodo: 'efectivo', p_monto: 5000 });
+  r = await rpc('bpos_venta_sin_conexion', { p: sc(m6, { cobrada: true, propina: null, items: [], pagos: [{ metodo: 'tarjeta', monto: m6.saldo }] }) });
+  assert.equal(r.cuenta.estado, 'pagada');
+  assert.equal(r.cuenta.pagado, m6.total);
+
+  // 3. La cerraron en otro equipo: conflicto, y el admin la registra como venta aparte
+  const m8 = await cuentaCon(rpc, 'Mesa 8', [['BAR-001', 1]]);
+  await rpc('bpos_pagar', { p_cuenta: m8.id, p_metodo: 'efectivo', p_monto: m8.saldo });
+  await rpc('bpos_cerrar_cuenta', { p_cuenta: m8.id });
+  const p8 = sc(m8, { cobrada: true, propina: null, items: [], pagos: [{ metodo: 'efectivo', monto: m8.total }] });
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: p8 }), /^Conflicto: la cuenta «Mesa 8» ya no estaba abierta/);
+  r = await rpc('bpos_venta_sin_conexion', { p: { ...p8, aparte: true, items: [{ producto_id: null, nombre: 'Cobro sin conexión de «Mesa 8»', precio: m8.total, cantidad: 1 }] } });
+  assert.notEqual(r.cuenta.id, m8.id);
+  assert.equal(r.cuenta.estado, 'pagada');
+  assert.equal(r.cuenta.total, m8.total);
+
+  // 4. En otro equipo le sumaron consumo: se registra lo cobrado y queda abierta con el resto
+  const m9 = await cuentaCon(rpc, 'Mesa 9', [['BAR-001', 1]]);
+  const cobrado9 = m9.saldo;
+  await rpc('bpos_agregar_item', { p_cuenta: m9.id, p_producto: cerv.id, p_cantidad: 1 });
+  r = await rpc('bpos_venta_sin_conexion', { p: sc(m9, { cobrada: true, propina: null, items: [], pagos: [{ metodo: 'efectivo', monto: cobrado9 }], fe: true }) });
+  assert.equal(r.quedo_abierta, true);
+  assert.equal(r.cuenta.estado, 'abierta');
+  assert.equal(r.cuenta.saldo, precio);
+  assert.equal(r.cuenta.fe_solicitada, true, 'el cliente pidió factura: queda marcada');
+
+  // 5. En otro equipo ya le cobraron una parte: no se cobra dos veces
+  let m10 = await cuentaCon(rpc, 'Mesa 10', [['BAR-001', 2]]);
+  const saldo10 = m10.saldo;
+  await rpc('bpos_pagar', { p_cuenta: m10.id, p_metodo: 'efectivo', p_monto: 5000 });
+  await rechaza(rpc('bpos_venta_sin_conexion', { p: sc(m10, { cobrada: true, propina: null, items: [], pagos: [{ metodo: 'efectivo', monto: saldo10 }] }) }),
+    /^Conflicto: «Mesa 10» cambió en otro equipo/);
+  m10 = await rpc('bpos_cuenta', { p_cuenta: m10.id });
+  assert.equal(m10.estado, 'abierta', 'el intento fallido no deja nada a medias');
+  assert.equal(m10.pagado, 5000);
+
+  // 6. Sin cobrar: lo agregado sin conexión se suma a su pre-cuenta
+  const m11 = await cuentaCon(rpc, 'Mesa 11', [['BAR-001', 1]]);
+  r = await rpc('bpos_venta_sin_conexion', { p: sc(m11, { cobrada: false, items: [nueva(2)] }) });
+  assert.equal(r.cuenta.id, m11.id);
+  assert.equal(r.cuenta.estado, 'abierta');
+  assert.equal(r.cuenta.total, m11.total + 2 * precio);
+});
+
+test('sin conexión con factura electrónica: apagada por defecto, siempre con datáfono, y a mano si el cliente la pide', async () => {
+  const { rpc, comoUsuario } = await nuevaBase();
+  await comoUsuario(ADMIN.id);
+  const cat = await rpc('bpos_catalogo');
+  const cerv = cat.productos.find((p) => p.codigo === 'BAR-001');
+  await rpc('bpos_guardar_config', { p_clave: 'facturacion', p_valor: { ...cat.config.facturacion, activa: true, documento_id: 24, vendedor_id: 629, pagos: { efectivo: 1, tarjeta: 2 }, impuestos: { 'INC 8': 7081 } } });
+  await comoUsuario(CAJERO.id);
+  await rpc('bpos_abrir_turno', { p_base: 0 });
+  const precio = Number(cerv.precio);
+  const venta = (extra) => ({ id: crypto.randomUUID(), nombre: 'Barra', hecha_en: new Date().toISOString(), cobrada: true, propina: 0,
+    items: [{ producto_id: cerv.id, nombre: cerv.nombre, precio, cantidad: 1 }], pagos: [{ metodo: 'efectivo', monto: precio }], ...extra });
+
+  let r = await rpc('bpos_venta_sin_conexion', { p: venta() });
+  assert.equal(r.cuenta.fe_estado, 'no_aplica', 'por defecto, apagada');
+  r = await rpc('bpos_venta_sin_conexion', { p: venta({ fe: false, pagos: [{ metodo: 'tarjeta', monto: precio }] }) });
+  assert.equal(r.cuenta.fe_estado, 'pendiente', 'con datáfono siempre');
+  r = await rpc('bpos_venta_sin_conexion', { p: venta({ fe: true, cliente_nombre: 'Laura Gómez', cliente_doc: '1047382910', cliente_email: 'Laura@Correo.com' }) });
+  assert.equal(r.cuenta.fe_estado, 'pendiente', 'el cliente la pidió');
+  assert.equal(r.cuenta.cliente_doc, '1047382910');
+  assert.equal(r.cuenta.cliente_nombre, 'Laura Gómez');
+  assert.equal(r.cuenta.cliente_email, 'laura@correo.com');
+
+  // Pre-cuenta en la que el cliente pidió factura antes de caer el internet; sin conexión no se cambia: sigue pedida
+  let c = await cuentaCon(rpc, 'Mesa FE', [['BAR-001', 1]]);
+  c = await rpc('bpos_cuenta_fe', { p_cuenta: c.id, p_fe: true });
+  r = await rpc('bpos_venta_sin_conexion', { p: { id: crypto.randomUUID(), nombre: c.nombre, cuenta_id: c.id, cobrada: true, propina: null, items: [], fe: null, pagos: [{ metodo: 'efectivo', monto: c.saldo }] } });
+  assert.equal(r.cuenta.fe_estado, 'pendiente');
+  // …y si sin conexión la apagaron (no pagó con datáfono), no va
+  c = await cuentaCon(rpc, 'Mesa sin FE', [['BAR-001', 1]]);
+  c = await rpc('bpos_cuenta_fe', { p_cuenta: c.id, p_fe: true });
+  r = await rpc('bpos_venta_sin_conexion', { p: { id: crypto.randomUUID(), nombre: c.nombre, cuenta_id: c.id, cobrada: true, propina: null, items: [], fe: false, pagos: [{ metodo: 'efectivo', monto: c.saldo }] } });
+  assert.equal(r.cuenta.fe_estado, 'no_aplica');
 });

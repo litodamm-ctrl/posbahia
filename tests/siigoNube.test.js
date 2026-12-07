@@ -38,6 +38,9 @@ const LIBRO = [
   m('1047000001', 'tania de la hoz', '25050101', 'Salarios por pagar', 'CC-992-11', '30-11-2026', 0, 1423500),
   m('900226715', 'EPS SURA', '51057001', 'Aportes EPS', 'CC-992-11', '30-11-2026', 120000, 0),
   m('900226715', 'EPS SURA', '23701001', 'Aportes', 'CC-992-11', '30-11-2026', 0, 120000),
+  // La cancha: activo fijo (inversión), quedó por pagar en Siigo
+  m('901200924', 'CESPEDPAR COLOMBIA SAS', '151615', 'Cancha de Padel', 'FC-1-432', '27-05-2026', 200000000, 0),
+  m('901200924', 'CESPEDPAR COLOMBIA SAS', '22050501', 'Proveedores', 'FC-1-432', '27-05-2026', 0, 200000000),
   // Salida de inventario al costo (no es compra) y ajuste al peso (no es gasto)
   m('1', 'Empresa', '61350101', 'Costo de ventas', 'CC-999-3', '30-11-2026', 50000, 0),
   m('1', 'Empresa', '14350101', 'Mercancías', 'CC-999-3', '30-11-2026', 0, 50000),
@@ -60,6 +63,7 @@ test('libro auxiliar: ventas con impuestos y propinas, compras, gastos y nómina
   const cxp = leerCxp(detectarReporte(hoja([
     ['890903939', 'POSTOBON S.A', 0, 'FC-1-505', '27/11/2026', 'Cartagena', 0, 806148, 0, 806148],
     ['73091217', 'LOZANO CUELLO ALEJANDRO', 0, 'CC-10-51', '17/03/2026', 'Cartagena', 5500000, 0, 0, 5500000],
+    ['901200924', 'CESPEDPAR COLOMBIA SAS', 0, 'FE-732', '27/05/2026', 'Cartagena', 200000000, 0, 0, 200000000],
   ], CXP)));
   const r = procesarAuxiliar(movs, { cxp, facturas: { 'FC-1-505': 'FE-7788' } });
 
@@ -79,7 +83,11 @@ test('libro auxiliar: ventas con impuestos y propinas, compras, gastos y nómina
   // El arriendo sin pagar va como compra a crédito (para pagarlo desde la app), no como gasto
   const arr = r.compras.find((c) => c.ref.startsWith('CC-10-51'));
   assert.deepEqual([arr.total, arr.pagada, arr.items[0].descripcion], [5500000, false, 'Arrendamientos (gasto)']);
-  assert.equal(r.compras.length, 3, 'la salida de inventario al costo no es una compra');
+  assert.equal(r.compras.length, 4, 'la salida de inventario al costo no es una compra');
+  const cancha = r.compras.find((c) => c.ref.startsWith('FC-1-432'));
+  assert.deepEqual([cancha.inversion, cancha.pagada, cancha.total], [true, false, 200000000]);
+  assert.equal(pagada.inversion, false);
+  assert.deepEqual([r.resumen.inversiones, r.resumen.total_inversiones], [1, 200000000]);
 
   const porCat = Object.fromEntries(r.gastos.map((g) => [g.categoria + '|' + (g.detalle?.tipo || ''), g.valor]));
   assert.deepEqual(porCat, { 'servicios|': 700000, 'nomina|pago': 1423500, 'nomina|seguridad_social': 120000 });

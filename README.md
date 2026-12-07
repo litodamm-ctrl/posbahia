@@ -131,6 +131,12 @@ internet al menos una vez y no cerrar sesión ni borrar los datos del navegador.
   `public/plantilla-nomina.xlsx`). Se revisa cada fila (también repetidos de empleado, periodo y tipo) y se registra todo junto.
 - **Inventario → Importar** acepta el Excel de Siigo directamente.
 
+## Informes
+
+**Administración → Informes**: cada informe tiene **Ver** (cifras clave, una gráfica y la tabla tal como sale en el
+archivo, con las fechas de arriba) y **Descargar** (CSV para Excel o Google Sheets). Desde la vista, «Descargar CSV»
+usa los mismos datos, sin volver a consultar.
+
 ## Histórico de Siigo POS
 
 **Administración → Histórico Siigo** guarda las facturas que se hicieron en Siigo POS antes de la app, con
@@ -170,6 +176,10 @@ En el mismo *Importar* se suben, todos juntos, estos reportes de Siigo Nube; cad
   IVA → IVA, sin impuesto → exento) y categoría de la app; existencias solo las positivas. Opción para desactivar los
   productos de ejemplo que nunca se usaron.
 - **Búsqueda de terceros**: clientes con documento, solo los que aparecen en ventas o cartera (1305) del libro.
+
+Las compras que en Siigo son solo activos (15, 16, 17: la cancha, muebles, equipos, licencias) entran como
+**inversión**: se ven en Compras, pero no restan en el Resultado. Una compra corregida en la app (Editar: fecha,
+fecha del pago, inversión) ya no la cambia otra importación de Siigo, salvo para marcarla pagada.
 
 Todo es repetible sin duplicar (`siigo_ref` en compras y gastos). Ojo: volver a subir productos pone otra vez los precios
 y existencias de Siigo.

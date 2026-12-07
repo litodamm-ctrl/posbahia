@@ -1443,6 +1443,35 @@ test('Siigo Nube: compras y gastos se importan sin mover inventario ni caja, sin
   assert.equal(res.gastos, 1423500 + 6600000);
   assert.equal(res.gastos_por_categoria.nomina, 1423500);
 
+  // Inversión (la cancha): pagada por aporte de socio, se pasa a diciembre de 2025 y no resta en el Resultado
+  const cancha = { ref: 'FC-1-432|901200924', fecha: '2026-05-27', proveedor: 'CESPEDPAR COLOMBIA SAS', proveedor_nit: '901200924', factura: 'FE-732',
+    total: 200000000, pagada: false, vence: '2026-05-27', inversion: true, items: [{ descripcion: 'Cancha de Padel', cantidad: 1, costo_unit: 200000000, total: 200000000 }] };
+  await rpc('bpos_siigo_importar_compras', { p_filas: [cancha] });
+  let dc = await rpc('bpos_compras', { p_desde: '2026-05-01', p_hasta: '2026-05-31' });
+  const idCancha = dc.compras[0].id;
+  assert.deepEqual([dc.compras[0].inversion, dc.total, dc.inversiones], [true, 0, 200000000]);
+  let rm = await rpc('bpos_resultado', { p_desde: '2026-05-01', p_hasta: '2026-05-31' });
+  assert.deepEqual([rm.compras, rm.inversiones], [0, 200000000]);
+  await rpc('bpos_pagar_compra', { p_compra: idCancha, p_medio: 'otro', p_referencia: 'Aporte de socio · David Marrugo', p_fecha: '2026-05-27' });
+  // Fecha del pago antes de la factura: no
+  await rechaza(rpc('bpos_guardar_compra', { p: { id: idCancha, proveedor: 'CESPEDPAR COLOMBIA SAS', fecha: '2025-12-31', pagada_en: '2025-12-30', inversion: true } }), /fecha/i);
+  const ed = await rpc('bpos_guardar_compra', { p: { id: idCancha, proveedor: 'CESPEDPAR COLOMBIA SAS', proveedor_nit: '901200924', factura: 'FE-732',
+    fecha: '2025-12-31', pagada_en: '2025-12-31', referencia: 'Aporte de socio · David Marrugo', inversion: true } });
+  assert.deepEqual([ed.fecha, ed.pagada_en, ed.pagada, ed.inversion, ed.referencia], ['2025-12-31', '2025-12-31', true, true, 'Aporte de socio · David Marrugo']);
+  assert.equal((await rpc('bpos_compras', { p_desde: '2026-05-01', p_hasta: '2026-05-31' })).compras.length, 0);
+  rm = await rpc('bpos_resultado', { p_desde: '2025-12-01', p_hasta: '2025-12-31' });
+  assert.deepEqual([rm.compras, rm.inversiones, rm.resultado], [0, 200000000, 0]);
+  // Importar de Siigo otra vez (que la sigue teniendo en mayo y por pagar) no deshace lo corregido en la app
+  r = await rpc('bpos_siigo_importar_compras', { p_filas: [cancha] });
+  assert.deepEqual([r.nuevas, r.actualizadas], [0, 0]);
+  dc = await rpc('bpos_compras', { p_desde: '2025-12-01', p_hasta: '2025-12-31' });
+  assert.deepEqual([dc.compras[0].fecha, dc.compras[0].pagada, dc.inversiones], ['2025-12-31', true, 200000000]);
+  // Una compra nueva registrada como inversión
+  const nueva = await rpc('bpos_guardar_compra', { p: { proveedor: 'Muebles SAS', fecha: '2026-06-01', medio: 'transferencia', inversion: true,
+    items: [{ descripcion: 'Sillas', cantidad: 10, costo_unit: 100000 }] } });
+  assert.deepEqual([nueva.inversion, nueva.total], [true, 1000000]);
+  assert.equal((await rpc('bpos_resultado', { p_desde: '2026-06-01', p_hasta: '2026-06-30' })).compras, 0);
+
   // Ventas armadas del libro auxiliar: no pisan las del Excel de Siigo POS
   await rpc('bpos_siigo_importar', { p_filas: [{ comprobante: 'FV-4-1', turno: 7, fecha: '2026-01-11T14:20:00-05:00', vendedor: 'Tania', efectivo: 12000, total: 12000 }] });
   const v = await rpc('bpos_siigo_importar', { p_filas: [

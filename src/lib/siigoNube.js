@@ -251,8 +251,10 @@ export function procesarAuxiliar(movs, { cxp = [], facturas = {} } = {}) {
       const nombreProv = movs.find((m) => m.doc === p.doc && m.nit === prov)?.nombre || p.nombre;
       const c = compras.get(kPend) || {
         ref: `${p.doc}|${prov}`, fecha: p.fecha, proveedor: nombreProv || 'Proveedor', proveedor_nit: prov || null,
-        factura: facturas[p.doc] || p.doc, impuestos: 0, total: 0, pagada: !pend, vence: pend?.vence || null, items: [],
+        factura: facturas[p.doc] || p.doc, impuestos: 0, total: 0, pagada: !pend, vence: pend?.vence || null, inversion: true, items: [],
       };
+      // Inversión: todo lo de la factura es activo (propiedad, planta y equipo, intangibles, diferidos).
+      if (!(p.tipo === 'compra' && empieza(p.cuenta, '15', '16', '17'))) c.inversion = false;
       c.total += valor;
       c.impuestos += Math.round(p.iva);
       const desc = p.tipo === 'compra' ? p.cuentaNombre : `${p.cuentaNombre} (gasto)`;
@@ -288,6 +290,7 @@ export function procesarAuxiliar(movs, { cxp = [], facturas = {} } = {}) {
     inc: r2(contable.reduce((a, c) => a + c.inc, 0)), iva: r2(contable.reduce((a, c) => a + c.iva, 0)),
     propinas: r2(contable.reduce((a, c) => a + c.propina, 0)),
     compras: listaCompras.length, total_compras: listaCompras.reduce((a, c) => a + c.total, 0),
+    inversiones: listaCompras.filter((c) => c.inversion).length, total_inversiones: listaCompras.filter((c) => c.inversion).reduce((a, c) => a + c.total, 0),
     por_pagar: listaCompras.filter((c) => !c.pagada).length, total_por_pagar: listaCompras.filter((c) => !c.pagada).reduce((a, c) => a + c.total, 0),
     gastos: gastos.length, total_gastos: gastos.reduce((a, g) => a + g.valor, 0), por_categoria: porCategoria,
     sin_asignar: sinAsignar.sort((a, b) => b.valor - a.valor),

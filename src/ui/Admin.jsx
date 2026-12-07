@@ -109,7 +109,7 @@ function Resumen({ desde, hasta, irA }) {
           ? <div className="tarjeta"><span>Impuestos incluidos</span><b>{pesos(r.impuestos)}</b><span className="peq">INC {pesos(r.impoconsumo)} · IVA {pesos(r.impuestos - r.impoconsumo)} · se declaran a la DIAN</span></div>
           : <div className="tarjeta"><span>Impoconsumo (INC)</span><b>{pesos(r.impoconsumo)}</b><span className="peq">incluido en los precios · se declara a la DIAN</span></div>}
         <div className="tarjeta"><span>Ventas sin impuestos</span><b>{pesos(r.ventas_sin_impuestos)}</b></div>
-        <div className="tarjeta"><span>Compras</span><b>{pesos(r.compras)}</b><button className="btn chico fantasma" onClick={() => irA('compras')}>Ver compras</button></div>
+        <div className="tarjeta"><span>Compras</span><b>{pesos(r.compras)}</b>{r.inversiones > 0 && <span className="peq">+ {pesos(r.inversiones)} en inversiones (no restan)</span>}<button className="btn chico fantasma" onClick={() => irA('compras')}>Ver compras</button></div>
         <div className="tarjeta"><span>Gastos</span><b>{pesos(r.gastos)}</b><span className="peq">nómina {pesos(r.gastos_por_categoria.nomina || 0)}</span></div>
         <div className="tarjeta"><span>Resultado</span><b className={r.resultado < 0 ? 'alerta-txt' : 'ok-txt'}>{pesos(r.resultado)}</b><span className="peq">ventas sin impuestos − compras − gastos</span></div>
       </div>
@@ -174,7 +174,8 @@ function Compras({ desde, hasta }) {
     <>
       <div className="fila entre">
         <div className="kpis" style={{ flex: 1 }}>
-          <div className="tarjeta"><span>Compras del periodo</span><b>{pesos(d.total)}</b><span className="peq">{activas.length} factura{activas.length === 1 ? '' : 's'}</span></div>
+          <div className="tarjeta"><span>Compras del periodo</span><b>{pesos(d.total)}</b><span className="peq">{activas.length} factura{activas.length === 1 ? '' : 's'}{d.inversiones ? ' · sin inversiones' : ''}</span></div>
+          {d.inversiones > 0 && <div className="tarjeta"><span>Inversiones</span><b>{pesos(d.inversiones)}</b><span className="peq">activos (cancha, equipos…): no restan en el Resultado</span></div>}
           <div className="tarjeta"><span>Impuestos pagados en compras</span><b>{pesos(d.impuestos)}</b><span className="peq">IVA de los proveedores (va al costo)</span></div>
           <div className="tarjeta"><span>Por pagar</span><b className={d.por_pagar_total ? 'alerta-txt' : ''}>{pesos(d.por_pagar_total)}</b><span className="peq">{d.por_pagar.length} a crédito</span></div>
         </div>
@@ -209,7 +210,8 @@ function Compras({ desde, hasta }) {
                 <td data-l="Fecha">{fechaCorta(c.fecha)}</td>
                 <td data-l="Proveedor">{c.proveedor}{c.proveedor_nit ? <span className="peq suave"> · {c.proveedor_nit}</span> : null}<div className="peq suave">{c.items.length} renglón{c.items.length === 1 ? '' : 'es'}</div></td>
                 <td data-l="Factura">{c.factura || '—'}</td>
-                <td data-l="Pago">{c.anulado ? <span className="etiqueta roja">Anulada</span> : c.pagada ? MEDIO[c.pago_medio || c.medio] : <span className="etiqueta ambar">Por pagar</span>}</td>
+                <td data-l="Pago">{c.anulado ? <span className="etiqueta roja">Anulada</span> : c.pagada ? MEDIO[c.pago_medio || c.medio] : <span className="etiqueta ambar">Por pagar</span>}
+                  {c.inversion && !c.anulado && <span className="etiqueta" style={{ marginLeft: 6 }}>Inversión</span>}</td>
                 <td className="n" data-l="Total"><b>{pesos(c.total)}</b></td>
                 <td data-l="">
                   <div className="fila fin">
@@ -259,7 +261,9 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
     proveedor: compra?.proveedor || '', proveedor_nit: compra?.proveedor_nit || '', factura: compra?.factura || '',
     fecha: compra?.fecha || hoy(), medio: compra?.medio || 'transferencia', vence: compra?.vence || '',
     referencia: compra?.referencia || '', notas: compra?.notas || '', descuento: '', impuestos: '',
+    inversion: compra?.inversion || false, pagada_en: compra?.pagada_en || '',
   }));
+  const pagoEditable = editar && compra.pagada && !compra.caja;
   const [items, setItems] = useState(() => [renglonVacio()]);
   const [leida, setLeida] = useState(null);
   const [ocupado, setOcupado] = useState(false);
@@ -307,7 +311,7 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
   const guardar = async () => {
     setOcupado(true);
     try {
-      const c = await llamar('bpos_guardar_compra', { p: editar ? { ...f, id: compra.id } : {
+      const c = await llamar('bpos_guardar_compra', { p: editar ? { ...f, id: compra.id, pagada_en: pagoEditable ? f.pagada_en : null } : {
         ...f, descuento: desc, impuestos: imp,
         items: lineas.map((x) => ({
           producto_id: x.producto_id, descripcion: x.texto.trim(), cantidad: Number(String(x.cantidad).replace(',', '.')),
@@ -397,9 +401,14 @@ function CompraModal({ compra, proveedores, onCerrar, onListo }) {
       )}
       <div className="rejilla2">
         {(editar ? !compra.pagada : f.medio === 'credito') && <Campo etiqueta="Vence"><input type="date" value={f.vence} onChange={set('vence')} /></Campo>}
+        {pagoEditable && <Campo etiqueta="Fecha del pago"><input type="date" value={f.pagada_en} min={f.fecha} max={hoy()} onChange={set('pagada_en')} /></Campo>}
         <Campo etiqueta="Referencia del pago (opcional)"><input value={f.referencia} onChange={set('referencia')} maxLength={80} placeholder="Banco, n° de transferencia…" /></Campo>
       </div>
       <Campo etiqueta="Notas (opcional)"><input value={f.notas} onChange={set('notas')} maxLength={300} /></Campo>
+      <label className="fila" style={{ alignItems: 'flex-start', gap: 8 }}>
+        <input type="checkbox" checked={f.inversion} onChange={(e) => set('inversion')(e.target.checked)} style={{ marginTop: 3 }} />
+        <span><b>Es una inversión</b><span className="peq suave" style={{ display: 'block' }}>Activos que duran años (canchas, obras, muebles, equipos): se guardan aparte y no restan en el Resultado del periodo.</span></span>
+      </label>
     </Modal>
   );
 }
@@ -422,6 +431,7 @@ function VerCompra({ c, onCerrar }) {
       <div className="peq suave">
         Factura {c.factura || 'sin número'} del {fechaCorta(c.fecha)}{c.proveedor_nit ? ` · NIT ${c.proveedor_nit}` : ''} · registrada por {c.por} el {fechaHora(c.creado_en)}
       </div>
+      {c.inversion && <div><span className="etiqueta">Inversión</span> <span className="peq suave">no resta en el Resultado</span></div>}
       {c.anulado && <div className="etiqueta roja" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>Anulada por {c.anulado_por_nombre} el {fechaHora(c.anulado_en)}: {c.anulado_motivo}</div>}
       <VerItems c={c} />
       <table className="totales-compra" style={{ justifySelf: 'end' }}><tbody>
@@ -848,61 +858,220 @@ function NominaExcel({ desde, hasta, onCerrar, onListo }) {
 }
 
 /* ---------------------------- Informes ----------------------------- */
+// Cada informe se puede ver antes de descargarlo: cifras clave, una gráfica cuando ayuda y la tabla
+// tal como sale en el CSV. Descargar desde la vista usa los mismos datos (no vuelve a consultar).
+const MESES_CORTOS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+const mesCorto = (d) => `${MESES_CORTOS[Number(d.slice(5, 7)) - 1]} ${d.slice(2, 4)}`;
+const diaCorto = (d) => `${Number(d.slice(8, 10))} ${MESES_CORTOS[Number(d.slice(5, 7)) - 1]}`;
+const suma = (filas, f) => filas.reduce((a, x) => a + (Number(typeof f === 'function' ? f(x) : x[f]) || 0), 0);
+const contar = (filas, f) => filas.filter(f).length;
+// Columnas del CSV que son plata (se muestran como pesos en la vista previa).
+const ES_DINERO = /^(valor|total|ventas|base|impuesto|impuestos_factura|precio|precio_venta|costo|costo_unitario|propina|propinas|descuento|subtotal|importe|abonos|efectivo|datáfono|nequi|transferencia|daviplata|otro|pagado|devengado|deducciones|diferencia|entradas|salidas)(_|$)/;
+const NO_DINERO = /pct|empaque|cantidad|cuentas|dias|existencias|minimo/;
+const FILAS_VISTA = 50;
+
+/** Columnas verticales para una serie en el tiempo (un solo color, valor al pasar el dedo o el mouse). */
+function Columnas({ filas, formato = pesos }) {
+  const [sel, setSel] = useState(null);
+  const max = Math.max(1, ...filas.map((f) => f.valor));
+  const muchas = filas.length > 60;
+  const ver = sel ?? filas.reduce((m, f, i) => (f.valor > filas[m].valor ? i : m), 0);
+  return (
+    <div className="columnas" onMouseLeave={() => setSel(null)}>
+      <div className="peq col-dato" aria-live="polite">
+        <b>{filas[ver].etiqueta}</b> · {formato(filas[ver].valor)}{sel == null && filas.length > 1 ? <span className="suave"> (el más alto)</span> : null}
+      </div>
+      <div className={`col-area${muchas ? ' muchas' : ''}`} role="list">
+        {filas.map((f, i) => (
+          <div key={i} role="listitem" tabIndex={0} className={`col${sel === i ? ' on' : ''}`} aria-label={`${f.etiqueta}: ${formato(f.valor)}`}
+            onMouseEnter={() => setSel(i)} onFocus={() => setSel(i)} onClick={() => setSel(i)}>
+            <i style={{ height: `${(Math.max(0, f.valor) / max) * 100}%` }} />
+          </div>
+        ))}
+      </div>
+      <div className="col-eje"><span>{filas[0].etiqueta}</span>{filas.length > 2 && <span>{filas[Math.floor(filas.length / 2)].etiqueta}</span>}<span>{filas.at(-1).etiqueta}</span></div>
+    </div>
+  );
+}
+
+/** Barras horizontales para un ranking (los más vendidos, gastos por categoría…). */
+function Ranking({ filas, formato = pesos }) {
+  const max = Math.max(1, ...filas.map((f) => f.valor));
+  return (
+    <div className="barras">
+      {filas.map((f, i) => (
+        <div className="b" key={i}>
+          <span className="peq" title={f.etiqueta} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.etiqueta}</span>
+          <div className="riel"><i style={{ width: `${(Math.max(0, f.valor) / max) * 100}%` }} /></div>
+          <b className="num peq">{formato(f.valor)}{f.nota ? <span className="suave"> · {f.nota}</span> : null}</b>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const agrupar = (filas, clave, valor, tope = 12) => {
+  const m = new Map();
+  for (const x of filas) { const k = clave(x) || 'Sin dato'; m.set(k, (m.get(k) || 0) + (Number(valor(x)) || 0)); }
+  const todo = [...m].sort((a, b) => b[1] - a[1]);
+  const top = todo.slice(0, tope).map(([etiqueta, v]) => ({ etiqueta, valor: v }));
+  const resto = todo.slice(tope).reduce((a, [, v]) => a + v, 0);
+  return resto ? [...top, { etiqueta: `Otros (${todo.length - tope})`, valor: resto }] : top;
+};
+
+function VistaInforme({ inf, datos, desde, hasta, onDescargar, onCerrar }) {
+  const [todas, setTodas] = useState(false);
+  const { filas, cols, kpis = [], grafica } = datos;
+  const visibles = todas ? filas.slice(0, 1000) : filas.slice(0, FILAS_VISTA);
+  const celda = (c, x) => (typeof c.valor === 'function' ? c.valor(x) : x[c.valor]);
+  const dinero = (c) => ES_DINERO.test(c.titulo) && !NO_DINERO.test(c.titulo);
+  const mostrar = (c, v) => {
+    if (v == null || v === '') return '';
+    if (dinero(c) && v !== '' && !Number.isNaN(Number(v))) return pesos(v);
+    if (typeof v === 'number') return num(v);
+    return String(v);
+  };
+  const titulo = (t) => t.replace(/_/g, ' ').replace(/^./, (l) => l.toUpperCase());
+  const numerica = (c) => !/nit|documento|codigo|telefono|factura|referencia/.test(c.titulo)
+    && filas.slice(0, 20).some((x) => { const v = celda(c, x); return typeof v === 'number' || /^-?\d+(,\d+)?$/.test(String(v ?? '')); });
+  return (
+    <section className="tarjeta vista-informe" aria-label={`Vista previa: ${inf.titulo}`}>
+      <div className="fila entre" style={{ alignItems: 'flex-start', marginBottom: 10 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>{inf.titulo}</h3>
+          <div className="peq suave">{inf.sinRango ? 'Al día de hoy' : `${fechaCorta(desde)} – ${fechaCorta(hasta)}`} · {num(filas.length)} {filas.length === 1 ? 'fila' : 'filas'} en el archivo</div>
+        </div>
+        <div className="fila">
+          <button className="btn chico primario" disabled={!filas.length} onClick={onDescargar}>Descargar CSV</button>
+          <button className="btn chico fantasma" onClick={onCerrar}>Cerrar</button>
+        </div>
+      </div>
+      {!filas.length ? <div className="vacio">No hay datos en ese periodo. Cambia las fechas de arriba.</div> : <>
+        {kpis.length > 0 && (
+          <div className="kpis" style={{ marginBottom: 12 }}>
+            {kpis.map((k) => (
+              <div className="tarjeta" key={k.t}><span>{k.t}</span><b className={k.mal ? 'alerta-txt' : undefined}>{k.v}</b>{k.nota && <span className="peq">{k.nota}</span>}</div>
+            ))}
+          </div>
+        )}
+        {grafica && grafica.filas.length > 1 && (
+          <div style={{ marginBottom: 14 }}>
+            <h4 style={{ margin: '0 0 8px' }}>{grafica.titulo}</h4>
+            {grafica.tipo === 'tiempo' ? <Columnas filas={grafica.filas} formato={grafica.formato} /> : <Ranking filas={grafica.filas} formato={grafica.formato} />}
+          </div>
+        )}
+        <div className="tabla-wrap vista-tabla">
+          <table>
+            <thead><tr>{cols.map((c) => <th key={c.titulo} className={numerica(c) ? 'n' : undefined}>{titulo(c.titulo)}</th>)}</tr></thead>
+            <tbody>{visibles.map((x, i) => (
+              <tr key={i}>{cols.map((c) => <td key={c.titulo} className={numerica(c) ? 'n' : undefined}>{mostrar(c, celda(c, x))}</td>)}</tr>
+            ))}</tbody>
+          </table>
+        </div>
+        {filas.length > FILAS_VISTA && (
+          <p className="peq suave" style={{ marginBottom: 0 }}>
+            Mostrando {num(visibles.length)} de {num(filas.length)} filas.{' '}
+            {!todas && <button className="btn chico fantasma" onClick={() => setTodas(true)}>Ver {filas.length > 1000 ? 'las primeras 1.000' : 'todas'}</button>}
+            {todas && filas.length > 1000 && ' El archivo trae todas.'}
+          </p>
+        )}
+      </>}
+    </section>
+  );
+}
+
 function Informes({ desde, hasta }) {
   const { llamar, avisar, catalogo, config } = usePos();
   const soloInc = config.impuestos?.solo_inc !== false;
   const [ocupado, setOcupado] = useState(null);
+  const [vista, setVista] = useState(null); // { id, datos, desde, hasta }
   const rangoArgs = { p_desde: desde, p_hasta: hasta };
   const archivo = (base) => `${base}-bahia-${desde}_${hasta}.csv`;
-  const guardar = (base, filas, cols) => {
-    if (!filas.length) { avisar('No hay datos en ese periodo.'); return; }
-    descargar(archivo(base), escribirCsv(filas, cols));
-  };
 
   const INFORMES = [
     {
       id: 'resultado', titulo: 'Resumen del periodo', desc: 'Ventas, impoconsumo, compras, gastos por categoría y resultado; mes a mes si el rango es largo.',
-      fn: async () => {
+      cargar: async () => {
         const r = await llamar('bpos_resultado', rangoArgs);
         const fila = (concepto, valor, mes = 'Total') => ({ mes, concepto, valor });
         const lineas = (x, mes) => [
           fila('Ventas (con impoconsumo, sin propinas)', x.ventas, mes), fila('Impoconsumo (INC) incluido', x.impoconsumo, mes),
           fila('Otros impuestos incluidos', x.impuestos - x.impoconsumo, mes), fila('Ventas sin impuestos', x.ventas_sin_impuestos, mes),
           fila('Propinas', x.propinas, mes), fila('Descuentos', x.descuentos, mes), fila('Compras', x.compras, mes),
+          ...(x.inversiones ? [fila('Inversiones (activos; no restan en el resultado)', x.inversiones, mes)] : []),
           ...Object.entries(x.gastos_por_categoria).map(([k, v]) => fila(`Gasto · ${CAT[k] || k}`, v, mes)),
           fila('Total gastos', x.gastos, mes), fila('Resultado (ventas sin impuestos − compras − gastos)', x.resultado, mes),
         ];
-        const filas = [...lineas(r, `${desde} a ${hasta}`), fila('Cuentas por pagar a proveedores (hoy)', r.por_pagar_total),
-          ...r.por_mes.flatMap((m) => lineas(m, m.desde.slice(0, 7)))];
-        guardar('resumen', filas, [{ titulo: 'periodo', valor: 'mes' }, { titulo: 'concepto', valor: 'concepto' }, { titulo: 'valor', valor: 'valor' }]);
+        const hayAlgo = r.ventas || r.compras || r.gastos || r.inversiones;
+        return {
+          base: 'resumen',
+          filas: hayAlgo ? [...lineas(r, `${desde} a ${hasta}`), fila('Cuentas por pagar a proveedores (hoy)', r.por_pagar_total),
+            ...r.por_mes.flatMap((m) => lineas(m, m.desde.slice(0, 7)))] : [],
+          cols: [{ titulo: 'periodo', valor: 'mes' }, { titulo: 'concepto', valor: 'concepto' }, { titulo: 'valor', valor: 'valor' }],
+          kpis: [
+            { t: 'Ventas', v: pesos(r.ventas), nota: r.siigo?.facturas ? `incluye ${num(r.siigo.facturas)} facturas de Siigo` : `${num(r.cuentas)} cuentas` },
+            { t: 'Ventas sin impuestos', v: pesos(r.ventas_sin_impuestos), nota: `impuestos ${pesos(r.impuestos)}` },
+            { t: 'Compras', v: pesos(r.compras), nota: r.inversiones ? `+ ${pesos(r.inversiones)} en inversiones` : '' }, { t: 'Gastos', v: pesos(r.gastos) },
+            { t: 'Resultado', v: pesos(r.resultado), mal: r.resultado < 0 },
+          ],
+          grafica: r.por_mes.length > 1
+            ? { titulo: 'Ventas sin impuestos por mes', tipo: 'tiempo', filas: r.por_mes.map((m) => ({ etiqueta: mesCorto(m.desde), valor: m.ventas_sin_impuestos })) }
+            : { titulo: 'Gastos por categoría', tipo: 'ranking', filas: agrupar(Object.entries(r.gastos_por_categoria), ([k]) => CAT[k] || k, ([, v]) => v) },
+        };
       },
     },
     {
       id: 'comprobantes', titulo: 'Ventas por comprobante', desc: 'Una fila por venta: número, fecha, cliente, medios de pago, factura y total.',
-      fn: async () => guardar('comprobantes', await llamar('bpos_cuentas_cerradas', rangoArgs), [
-        { titulo: 'comprobante', valor: 'numero' }, { titulo: 'fecha', valor: (x) => fechaExcel(x.fecha) }, { titulo: 'estado', valor: 'estado' },
-        { titulo: 'cliente', valor: 'cliente' }, { titulo: 'documento', valor: 'cliente_doc' },
-        { titulo: 'medios_de_pago', valor: (x) => (x.metodos || '').split(', ').filter(Boolean).map((m) => metodoNombre[m] || m).join(' + ') },
-        { titulo: 'factura_electronica', valor: (x) => x.fe_numero || '' }, { titulo: 'estado_fe', valor: (x) => (x.fe_estado === 'no_aplica' ? '' : x.fe_estado) },
-        { titulo: 'ref_factura', valor: 'ref_factura' }, { titulo: 'descuento', valor: 'descuento' }, { titulo: 'propina', valor: 'propina' },
-        { titulo: 'total', valor: 'total' }, { titulo: 'cerro', valor: 'cerrada_por' }, { titulo: 'motivo_anulacion', valor: 'anulacion_motivo' },
-      ]),
+      cargar: async () => {
+        const filas = await llamar('bpos_cuentas_cerradas', rangoArgs);
+        const ok = filas.filter((x) => x.estado !== 'anulada');
+        const total = suma(ok, 'total');
+        const porDia = agrupar(ok, (x) => fechaExcel(x.fecha).slice(0, 10), (x) => x.total, 1000).sort((a, b) => (a.etiqueta < b.etiqueta ? -1 : 1));
+        return {
+          base: 'comprobantes', filas,
+          cols: [
+            { titulo: 'comprobante', valor: 'numero' }, { titulo: 'fecha', valor: (x) => fechaExcel(x.fecha) }, { titulo: 'estado', valor: 'estado' },
+            { titulo: 'cliente', valor: 'cliente' }, { titulo: 'documento', valor: 'cliente_doc' },
+            { titulo: 'medios_de_pago', valor: (x) => (x.metodos || '').split(', ').filter(Boolean).map((m) => metodoNombre[m] || m).join(' + ') },
+            { titulo: 'factura_electronica', valor: (x) => x.fe_numero || '' }, { titulo: 'estado_fe', valor: (x) => (x.fe_estado === 'no_aplica' ? '' : x.fe_estado) },
+            { titulo: 'ref_factura', valor: 'ref_factura' }, { titulo: 'descuento', valor: 'descuento' }, { titulo: 'propina', valor: 'propina' },
+            { titulo: 'total', valor: 'total' }, { titulo: 'cerro', valor: 'cerrada_por' }, { titulo: 'motivo_anulacion', valor: 'anulacion_motivo' },
+          ],
+          kpis: [
+            { t: 'Ventas', v: num(ok.length) }, { t: 'Total vendido', v: pesos(total) },
+            { t: 'Ticket promedio', v: pesos(ok.length ? total / ok.length : 0) }, { t: 'Propinas', v: pesos(suma(ok, 'propina')) },
+            { t: 'Anuladas', v: num(filas.length - ok.length), mal: filas.length > ok.length },
+          ],
+          grafica: { titulo: 'Vendido por día', tipo: 'tiempo', filas: porDia.map((d) => ({ etiqueta: diaCorto(d.etiqueta), valor: d.valor })) },
+        };
+      },
     },
     {
       id: 'ventas_detalle', titulo: 'Ventas detalladas', desc: 'Cada producto vendido con comprobante, cantidad, precio, importe e impuesto.',
-      fn: async () => guardar('ventas-detalle', await llamar('bpos_ventas_detalle', rangoArgs), [
-        { titulo: 'fecha', valor: 'fecha' }, { titulo: 'jornada', valor: 'jornada' }, { titulo: 'comprobante', valor: 'comprobante' },
-        { titulo: 'cliente', valor: 'cliente' }, { titulo: 'documento', valor: 'cliente_doc' }, { titulo: 'codigo', valor: 'codigo' },
-        { titulo: 'producto', valor: 'producto' }, { titulo: 'categoria', valor: 'categoria' }, { titulo: 'area', valor: (x) => areaNombre[x.area] || x.area },
-        { titulo: 'cantidad', valor: (x) => dec(x.cantidad) }, { titulo: 'precio', valor: 'precio' }, { titulo: 'importe', valor: 'importe' },
-        { titulo: 'impuesto', valor: 'impuesto' }, { titulo: 'impuesto_pct', valor: (x) => dec(x.impuesto_pct) },
-        { titulo: 'base', valor: (x) => Math.round(x.importe / (1 + Number(x.impuesto_pct) / 100)) },
-        { titulo: 'valor_impuesto', valor: (x) => x.importe - Math.round(x.importe / (1 + Number(x.impuesto_pct) / 100)) },
-      ]),
+      cargar: async () => {
+        const filas = await llamar('bpos_ventas_detalle', rangoArgs);
+        const base = (x) => Math.round(x.importe / (1 + Number(x.impuesto_pct) / 100));
+        return {
+          base: 'ventas-detalle', filas,
+          cols: [
+            { titulo: 'fecha', valor: 'fecha' }, { titulo: 'jornada', valor: 'jornada' }, { titulo: 'comprobante', valor: 'comprobante' },
+            { titulo: 'cliente', valor: 'cliente' }, { titulo: 'documento', valor: 'cliente_doc' }, { titulo: 'codigo', valor: 'codigo' },
+            { titulo: 'producto', valor: 'producto' }, { titulo: 'categoria', valor: 'categoria' }, { titulo: 'area', valor: (x) => areaNombre[x.area] || x.area },
+            { titulo: 'cantidad', valor: (x) => dec(x.cantidad) }, { titulo: 'precio', valor: 'precio' }, { titulo: 'importe', valor: 'importe' },
+            { titulo: 'impuesto', valor: 'impuesto' }, { titulo: 'impuesto_pct', valor: (x) => dec(x.impuesto_pct) },
+            { titulo: 'base', valor: base }, { titulo: 'valor_impuesto', valor: (x) => x.importe - base(x) },
+          ],
+          kpis: [
+            { t: 'Renglones', v: num(filas.length) }, { t: 'Unidades', v: num(suma(filas, 'cantidad')) },
+            { t: 'Vendido', v: pesos(suma(filas, 'importe')) }, { t: 'Impuestos', v: pesos(suma(filas, (x) => x.importe - base(x))) },
+          ],
+          grafica: { titulo: 'Vendido por área', tipo: 'ranking', filas: agrupar(filas, (x) => areaNombre[x.area] || x.area, (x) => x.importe) },
+        };
+      },
     },
     {
       id: 'ventas_producto', titulo: 'Ventas por producto', desc: 'Unidades y valor vendido de cada producto, con base e impoconsumo.',
-      fn: async () => {
+      cargar: async () => {
         const det = await llamar('bpos_ventas_detalle', rangoArgs);
         const por = new Map();
         for (const x of det) {
@@ -912,136 +1081,314 @@ function Informes({ desde, hasta }) {
           g.cantidad += Number(x.cantidad); g.importe += x.importe; g.base += base; g.impuesto += x.importe - base;
           por.set(k, g);
         }
-        guardar('ventas-por-producto', [...por.values()].sort((a, b) => b.importe - a.importe), [
-          { titulo: 'codigo', valor: 'codigo' }, { titulo: 'producto', valor: 'producto' }, { titulo: 'categoria', valor: 'categoria' }, { titulo: 'area', valor: 'area' },
-          { titulo: 'cantidad', valor: (x) => dec(x.cantidad) }, { titulo: 'ventas', valor: 'importe' }, { titulo: 'base', valor: 'base' }, { titulo: 'impuesto', valor: 'impuesto' },
-        ]);
+        const filas = [...por.values()].sort((a, b) => b.importe - a.importe);
+        return {
+          base: 'ventas-por-producto', filas,
+          cols: [
+            { titulo: 'codigo', valor: 'codigo' }, { titulo: 'producto', valor: 'producto' }, { titulo: 'categoria', valor: 'categoria' }, { titulo: 'area', valor: 'area' },
+            { titulo: 'cantidad', valor: (x) => dec(x.cantidad) }, { titulo: 'ventas', valor: 'importe' }, { titulo: 'base', valor: 'base' }, { titulo: 'impuesto', valor: 'impuesto' },
+          ],
+          kpis: [
+            { t: 'Productos vendidos', v: num(filas.length) }, { t: 'Unidades', v: num(suma(filas, 'cantidad')) },
+            { t: 'Vendido', v: pesos(suma(filas, 'importe')) },
+            { t: 'El más vendido', v: filas[0]?.producto || '—', nota: filas[0] ? pesos(filas[0].importe) : '' },
+          ],
+          grafica: { titulo: 'Los 12 que más venden', tipo: 'ranking',
+            filas: filas.slice(0, 12).map((x) => ({ etiqueta: x.producto, valor: x.importe, nota: `${num(x.cantidad)} und.` })) },
+        };
       },
     },
     {
       id: 'ventas_dia', titulo: 'Ventas por día', desc: 'Cuentas y ventas de cada jornada (de 6:00 a. m. a 6:00 a. m.).',
-      fn: async () => guardar('ventas-por-dia', (await llamar('bpos_reporte', rangoArgs)).por_dia, [
-        { titulo: 'jornada', valor: 'dia' }, { titulo: 'cuentas', valor: 'cuentas' }, { titulo: 'ventas', valor: 'ventas' },
-      ]),
+      cargar: async () => {
+        const filas = (await llamar('bpos_reporte', rangoArgs)).por_dia;
+        const total = suma(filas, 'ventas');
+        const mejor = filas.reduce((m, x) => (!m || x.ventas > m.ventas ? x : m), null);
+        return {
+          base: 'ventas-por-dia', filas,
+          cols: [{ titulo: 'jornada', valor: 'dia' }, { titulo: 'cuentas', valor: 'cuentas' }, { titulo: 'ventas', valor: 'ventas' }],
+          kpis: [
+            { t: 'Días con ventas', v: num(filas.length) }, { t: 'Vendido', v: pesos(total) },
+            { t: 'Promedio por día', v: pesos(filas.length ? total / filas.length : 0) },
+            { t: 'Mejor día', v: mejor ? fechaCorta(mejor.dia) : '—', nota: mejor ? pesos(mejor.ventas) : '' },
+          ],
+          grafica: { titulo: 'Ventas por jornada', tipo: 'tiempo',
+            filas: [...filas].sort((a, b) => (a.dia < b.dia ? -1 : 1)).map((x) => ({ etiqueta: diaCorto(x.dia), valor: x.ventas })) },
+        };
+      },
     },
     {
       id: 'impoconsumo', titulo: soloInc ? 'Impoconsumo (INC) para la declaración' : 'Impuestos de las ventas (INC e IVA)',
       desc: 'Ventas, base e impuesto por tarifa; y por mes cuando el rango tiene varios meses.',
-      fn: async () => {
+      cargar: async () => {
         const tarifas = (rep, periodo) => rep.impuestos.map((i) => ({ periodo, tarifa: i.impuesto === 'EXENTO' ? 'Sin impuesto' : `${i.impuesto} ${num(i.impuesto_pct)}%`, ventas: i.bruto, base: i.bruto - i.valor, impuesto: i.valor }));
         const [rep, res] = await Promise.all([llamar('bpos_reporte', rangoArgs), llamar('bpos_resultado', rangoArgs)]);
-        const filas = tarifas(rep, `${desde} a ${hasta}`);
-        for (const m of res.por_mes) filas.push(...tarifas(await llamar('bpos_reporte', { p_desde: m.desde, p_hasta: m.hasta }), m.desde.slice(0, 7)));
-        guardar('impoconsumo', filas, [{ titulo: 'periodo', valor: 'periodo' }, { titulo: 'tarifa', valor: 'tarifa' }, { titulo: 'ventas', valor: 'ventas' }, { titulo: 'base', valor: 'base' }, { titulo: 'impuesto', valor: 'impuesto' }]);
+        const total = tarifas(rep, `${desde} a ${hasta}`);
+        const filas = [...total];
+        const meses = [];
+        for (const m of res.por_mes) {
+          const t = tarifas(await llamar('bpos_reporte', { p_desde: m.desde, p_hasta: m.hasta }), m.desde.slice(0, 7));
+          filas.push(...t);
+          meses.push({ etiqueta: mesCorto(m.desde), valor: suma(t, 'impuesto') });
+        }
+        return {
+          base: 'impoconsumo', filas,
+          cols: [{ titulo: 'periodo', valor: 'periodo' }, { titulo: 'tarifa', valor: 'tarifa' }, { titulo: 'ventas', valor: 'ventas' }, { titulo: 'base', valor: 'base' }, { titulo: 'impuesto', valor: 'impuesto' }],
+          kpis: [
+            { t: 'Ventas', v: pesos(suma(total, 'ventas')) }, { t: 'Base', v: pesos(suma(total, 'base')) },
+            { t: soloInc ? 'Impoconsumo a declarar' : 'Impuestos a declarar', v: pesos(suma(total, 'impuesto')) },
+          ],
+          grafica: meses.length > 1 ? { titulo: 'Impuesto por mes', tipo: 'tiempo', filas: meses }
+            : { titulo: 'Ventas por tarifa', tipo: 'ranking', filas: total.map((t) => ({ etiqueta: t.tarifa, valor: t.ventas })) },
+        };
       },
     },
     {
       id: 'compras', titulo: 'Compras', desc: 'Cada renglón de las facturas de proveedores, con totales de la factura y cómo se pagó.',
-      fn: async () => {
+      cargar: async () => {
         const d = await llamar('bpos_compras', rangoArgs);
-        const filas = d.compras.flatMap((c) => c.items.map((i, k) => ({ c, i, primero: k === 0 })));
-        guardar('compras', filas, [
-          { titulo: 'compra', valor: (x) => x.c.numero }, { titulo: 'fecha', valor: (x) => x.c.fecha }, { titulo: 'proveedor', valor: (x) => x.c.proveedor },
-          { titulo: 'nit', valor: (x) => x.c.proveedor_nit }, { titulo: 'factura', valor: (x) => x.c.factura }, { titulo: 'estado', valor: (x) => (x.c.anulado ? 'Anulada' : x.c.pagada ? 'Pagada' : 'Por pagar') },
-          { titulo: 'codigo', valor: (x) => x.i.codigo }, { titulo: 'producto_o_concepto', valor: (x) => x.i.descripcion },
-          { titulo: 'cantidad', valor: (x) => dec(x.i.cantidad) }, { titulo: 'unidades_por_empaque', valor: (x) => dec(x.i.empaque) },
-          { titulo: 'costo_unitario', valor: (x) => x.i.costo_unit }, { titulo: 'total_renglon', valor: (x) => x.i.total },
-          { titulo: 'subtotal_factura', valor: (x) => (x.primero ? x.c.subtotal : '') }, { titulo: 'descuento_factura', valor: (x) => (x.primero ? x.c.descuento : '') },
-          { titulo: 'impuestos_factura', valor: (x) => (x.primero ? x.c.impuestos : '') }, { titulo: 'total_factura', valor: (x) => (x.primero ? x.c.total : '') },
-          { titulo: 'medio', valor: (x) => MEDIO[x.c.pago_medio || x.c.medio] }, { titulo: 'referencia', valor: (x) => x.c.referencia },
-        ]);
+        const vivas = d.compras.filter((c) => !c.anulado);
+        return {
+          base: 'compras',
+          filas: d.compras.flatMap((c) => c.items.map((i, k) => ({ c, i, primero: k === 0 }))),
+          cols: [
+            { titulo: 'compra', valor: (x) => x.c.numero }, { titulo: 'fecha', valor: (x) => x.c.fecha }, { titulo: 'proveedor', valor: (x) => x.c.proveedor },
+            { titulo: 'nit', valor: (x) => x.c.proveedor_nit }, { titulo: 'factura', valor: (x) => x.c.factura }, { titulo: 'estado', valor: (x) => (x.c.anulado ? 'Anulada' : x.c.pagada ? 'Pagada' : 'Por pagar') },
+            { titulo: 'inversion', valor: (x) => (x.c.inversion ? 'Sí' : '') },
+            { titulo: 'codigo', valor: (x) => x.i.codigo }, { titulo: 'producto_o_concepto', valor: (x) => x.i.descripcion },
+            { titulo: 'cantidad', valor: (x) => dec(x.i.cantidad) }, { titulo: 'unidades_por_empaque', valor: (x) => dec(x.i.empaque) },
+            { titulo: 'costo_unitario', valor: (x) => x.i.costo_unit }, { titulo: 'total_renglon', valor: (x) => x.i.total },
+            { titulo: 'subtotal_factura', valor: (x) => (x.primero ? x.c.subtotal : '') }, { titulo: 'descuento_factura', valor: (x) => (x.primero ? x.c.descuento : '') },
+            { titulo: 'impuestos_factura', valor: (x) => (x.primero ? x.c.impuestos : '') }, { titulo: 'total_factura', valor: (x) => (x.primero ? x.c.total : '') },
+            { titulo: 'medio', valor: (x) => MEDIO[x.c.pago_medio || x.c.medio] }, { titulo: 'referencia', valor: (x) => x.c.referencia },
+          ],
+          kpis: [
+            { t: 'Facturas', v: num(vivas.length) }, { t: 'Total comprado', v: pesos(suma(vivas.filter((c) => !c.inversion), 'total')),
+              nota: vivas.some((c) => c.inversion) ? `+ ${pesos(suma(vivas.filter((c) => c.inversion), 'total'))} en inversiones` : '' },
+            { t: 'IVA pagado', v: pesos(suma(vivas, 'impuestos')) },
+            { t: 'De estas, por pagar', v: pesos(suma(vivas.filter((c) => !c.pagada), 'total')), nota: `${num(contar(vivas, (c) => !c.pagada))} facturas`, mal: vivas.some((c) => !c.pagada) },
+          ],
+          grafica: { titulo: vivas.some((c) => c.inversion) ? 'Compras e inversiones por proveedor' : 'Compras por proveedor', tipo: 'ranking',
+            filas: agrupar(vivas, (c) => c.proveedor, (c) => c.total, 10) },
+        };
       },
     },
     {
-      id: 'por_pagar', titulo: 'Cuentas por pagar', desc: 'Compras a crédito pendientes de pago (de cualquier fecha).',
-      fn: async () => guardar('por-pagar', (await llamar('bpos_compras', rangoArgs)).por_pagar, [
-        { titulo: 'compra', valor: 'numero' }, { titulo: 'fecha', valor: 'fecha' }, { titulo: 'proveedor', valor: 'proveedor' }, { titulo: 'nit', valor: 'proveedor_nit' },
-        { titulo: 'factura', valor: 'factura' }, { titulo: 'vence', valor: 'vence' }, { titulo: 'total', valor: 'total' },
-      ]),
+      id: 'por_pagar', titulo: 'Cuentas por pagar', desc: 'Compras a crédito pendientes de pago (de cualquier fecha).', sinRango: true,
+      cargar: async () => {
+        const filas = (await llamar('bpos_compras', rangoArgs)).por_pagar;
+        const vencidas = filas.filter((x) => x.vence && x.vence < hoy());
+        return {
+          base: 'por-pagar', filas,
+          cols: [
+            { titulo: 'compra', valor: 'numero' }, { titulo: 'fecha', valor: 'fecha' }, { titulo: 'proveedor', valor: 'proveedor' }, { titulo: 'nit', valor: 'proveedor_nit' },
+            { titulo: 'factura', valor: 'factura' }, { titulo: 'vence', valor: 'vence' }, { titulo: 'total', valor: 'total' },
+          ],
+          kpis: [
+            { t: 'Facturas por pagar', v: num(filas.length) }, { t: 'Total por pagar', v: pesos(suma(filas, 'total')) },
+            { t: 'Vencidas', v: pesos(suma(vencidas, 'total')), nota: `${num(vencidas.length)} facturas`, mal: vencidas.length > 0 },
+          ],
+          grafica: { titulo: 'Por pagar por proveedor', tipo: 'ranking', filas: agrupar(filas, (x) => x.proveedor, (x) => x.total, 10) },
+        };
+      },
     },
     {
       id: 'gastos', titulo: 'Gastos', desc: 'Todos los gastos con categoría, a quién se pagó, medio y referencia.',
-      fn: async () => guardar('gastos', (await llamar('bpos_gastos', rangoArgs)).gastos, [
-        { titulo: 'fecha', valor: 'fecha' }, { titulo: 'categoria', valor: 'categoria_nombre' }, { titulo: 'descripcion', valor: 'descripcion' },
-        { titulo: 'pagado_a', valor: 'beneficiario' }, { titulo: 'medio', valor: (x) => MEDIO[x.medio] }, { titulo: 'referencia', valor: 'referencia' },
-        { titulo: 'valor', valor: 'valor' }, { titulo: 'estado', valor: (x) => (x.anulado ? `Anulado: ${x.anulado_motivo}` : '') }, { titulo: 'registro', valor: 'por' },
-      ]),
+      cargar: async () => {
+        const filas = (await llamar('bpos_gastos', rangoArgs)).gastos;
+        const vivos = filas.filter((g) => !g.anulado);
+        return {
+          base: 'gastos', filas,
+          cols: [
+            { titulo: 'fecha', valor: 'fecha' }, { titulo: 'categoria', valor: 'categoria_nombre' }, { titulo: 'descripcion', valor: 'descripcion' },
+            { titulo: 'pagado_a', valor: 'beneficiario' }, { titulo: 'medio', valor: (x) => MEDIO[x.medio] }, { titulo: 'referencia', valor: 'referencia' },
+            { titulo: 'valor', valor: 'valor' }, { titulo: 'estado', valor: (x) => (x.anulado ? `Anulado: ${x.anulado_motivo}` : '') }, { titulo: 'registro', valor: 'por' },
+          ],
+          kpis: [
+            { t: 'Gastos', v: num(vivos.length) }, { t: 'Total', v: pesos(suma(vivos, 'valor')) },
+            { t: 'Nómina', v: pesos(suma(vivos.filter((g) => g.categoria === 'nomina'), 'valor')) },
+            { t: 'Anulados', v: num(filas.length - vivos.length) },
+          ],
+          grafica: { titulo: 'Gastos por categoría', tipo: 'ranking', filas: agrupar(vivos, (g) => g.categoria_nombre || CAT[g.categoria], (g) => g.valor) },
+        };
+      },
     },
     {
       id: 'nomina', titulo: 'Nómina', desc: 'Pagos por empleado con periodo, devengado, deducciones y neto pagado.',
-      fn: async () => guardar('nomina', (await llamar('bpos_gastos', rangoArgs)).gastos.filter((g) => g.categoria === 'nomina'), [
-        { titulo: 'fecha', valor: 'fecha' }, { titulo: 'tipo', valor: (x) => TIPO_NOM[x.detalle?.tipo || 'pago'] }, { titulo: 'empleado', valor: (x) => x.detalle?.empleado || x.beneficiario },
-        { titulo: 'cargo', valor: (x) => x.detalle?.cargo }, { titulo: 'periodo', valor: (x) => x.detalle?.periodo }, { titulo: 'dias', valor: (x) => x.detalle?.dias },
-        { titulo: 'devengado', valor: (x) => x.detalle?.devengado }, { titulo: 'deducciones', valor: (x) => x.detalle?.deducciones }, { titulo: 'pagado', valor: 'valor' },
-        { titulo: 'medio', valor: (x) => MEDIO[x.medio] }, { titulo: 'referencia', valor: 'referencia' }, { titulo: 'estado', valor: (x) => (x.anulado ? 'Anulado' : '') },
-      ]),
+      cargar: async () => {
+        const filas = (await llamar('bpos_gastos', rangoArgs)).gastos.filter((g) => g.categoria === 'nomina');
+        const vivos = filas.filter((g) => !g.anulado);
+        const empleado = (g) => g.detalle?.empleado || g.beneficiario || (g.detalle?.tipo === 'seguridad_social' ? 'Seguridad social' : 'Sin nombre');
+        return {
+          base: 'nomina', filas,
+          cols: [
+            { titulo: 'fecha', valor: 'fecha' }, { titulo: 'tipo', valor: (x) => TIPO_NOM[x.detalle?.tipo || 'pago'] }, { titulo: 'empleado', valor: (x) => x.detalle?.empleado || x.beneficiario },
+            { titulo: 'cargo', valor: (x) => x.detalle?.cargo }, { titulo: 'periodo', valor: (x) => x.detalle?.periodo }, { titulo: 'dias', valor: (x) => x.detalle?.dias },
+            { titulo: 'devengado', valor: (x) => x.detalle?.devengado }, { titulo: 'deducciones', valor: (x) => x.detalle?.deducciones }, { titulo: 'pagado', valor: 'valor' },
+            { titulo: 'medio', valor: (x) => MEDIO[x.medio] }, { titulo: 'referencia', valor: 'referencia' }, { titulo: 'estado', valor: (x) => (x.anulado ? 'Anulado' : '') },
+          ],
+          kpis: [
+            { t: 'Pagos', v: num(vivos.length) }, { t: 'Total pagado', v: pesos(suma(vivos, 'valor')) },
+            { t: 'Personas', v: num(new Set(vivos.filter((g) => g.detalle?.tipo !== 'seguridad_social').map(empleado)).size) },
+            { t: 'Seguridad social', v: pesos(suma(vivos.filter((g) => g.detalle?.tipo === 'seguridad_social'), 'valor')) },
+          ],
+          grafica: { titulo: 'Pagado por persona', tipo: 'ranking', filas: agrupar(vivos, empleado, (g) => g.valor, 12) },
+        };
+      },
     },
     {
       id: 'cajas', titulo: 'Cierres de caja', desc: 'Cada caja: base, cobros por medio, efectivo esperado, contado y diferencia.',
-      fn: async () => {
-        const t = (await llamar('bpos_turnos', { p_limite: 200 })).filter((x) => { const d = new Date(x.abierto_en).toLocaleDateString('en-CA', { timeZone: 'America/Bogota' }); return d >= desde && d <= hasta; });
-        guardar('cierres-de-caja', t, [
-          { titulo: 'caja', valor: 'numero' }, { titulo: 'abrio', valor: (x) => `${fechaExcel(x.abierto_en)} ${x.abierto_por}` },
-          { titulo: 'cerro', valor: (x) => (x.cerrado_en ? `${fechaExcel(x.cerrado_en)} ${x.cerrado_por}` : 'Abierta') }, { titulo: 'base', valor: 'base' },
-          ...['efectivo', 'tarjeta', 'nequi', 'transferencia', 'daviplata', 'otro'].map((m) => ({ titulo: metodoNombre[m].toLowerCase(), valor: (x) => x.pagos?.[m] || 0 })),
-          { titulo: 'total_recibido', valor: 'total_pagos' }, { titulo: 'propinas', valor: 'propinas' }, { titulo: 'entradas', valor: 'entradas' }, { titulo: 'salidas', valor: 'salidas' },
-          { titulo: 'efectivo_esperado', valor: 'efectivo_esperado' }, { titulo: 'efectivo_contado', valor: 'efectivo_contado' }, { titulo: 'diferencia', valor: 'diferencia' }, { titulo: 'notas', valor: 'notas' },
-        ]);
+      cargar: async () => {
+        const filas = (await llamar('bpos_turnos', { p_limite: 200 })).filter((x) => { const d = new Date(x.abierto_en).toLocaleDateString('en-CA', { timeZone: 'America/Bogota' }); return d >= desde && d <= hasta; });
+        const cerradas = filas.filter((x) => x.cerrado_en);
+        return {
+          base: 'cierres-de-caja', filas,
+          cols: [
+            { titulo: 'caja', valor: 'numero' }, { titulo: 'abrio', valor: (x) => `${fechaExcel(x.abierto_en)} ${x.abierto_por}` },
+            { titulo: 'cerro', valor: (x) => (x.cerrado_en ? `${fechaExcel(x.cerrado_en)} ${x.cerrado_por}` : 'Abierta') }, { titulo: 'base', valor: 'base' },
+            ...['efectivo', 'tarjeta', 'nequi', 'transferencia', 'daviplata', 'otro'].map((m) => ({ titulo: metodoNombre[m].toLowerCase(), valor: (x) => x.pagos?.[m] || 0 })),
+            { titulo: 'total_recibido', valor: 'total_pagos' }, { titulo: 'propinas', valor: 'propinas' }, { titulo: 'entradas', valor: 'entradas' }, { titulo: 'salidas', valor: 'salidas' },
+            { titulo: 'efectivo_esperado', valor: 'efectivo_esperado' }, { titulo: 'efectivo_contado', valor: 'efectivo_contado' }, { titulo: 'diferencia', valor: 'diferencia' }, { titulo: 'notas', valor: 'notas' },
+          ],
+          kpis: [
+            { t: 'Cajas', v: num(filas.length), nota: `${num(filas.length - cerradas.length)} abiertas` }, { t: 'Total recibido', v: pesos(suma(filas, 'total_pagos')) },
+            { t: 'Diferencias de efectivo', v: pesos(suma(cerradas, 'diferencia')), mal: suma(cerradas, 'diferencia') < 0,
+              nota: `${num(contar(cerradas, (x) => Number(x.diferencia)))} cajas con diferencia` },
+          ],
+          grafica: { titulo: 'Recibido por medio de pago', tipo: 'ranking',
+            filas: ['efectivo', 'tarjeta', 'nequi', 'transferencia', 'daviplata', 'otro'].map((m) => ({ etiqueta: metodoNombre[m], valor: suma(filas, (x) => x.pagos?.[m]) })).filter((x) => x.valor) },
+        };
       },
     },
     {
       id: 'turnos', titulo: 'Turnos de cajeros', desc: 'Quién trabajó, cuánto cobró por medio de pago y qué efectivo entregó.',
-      fn: async () => guardar('turnos-cajeros', await llamar('bpos_turnos_cajero', rangoArgs), [
-        { titulo: 'turno', valor: 'numero' }, { titulo: 'caja', valor: 'caja' }, { titulo: 'cajero', valor: 'cajero' },
-        { titulo: 'desde', valor: (x) => fechaExcel(x.abierto_en) }, { titulo: 'hasta', valor: (x) => (x.cerrado_en ? fechaExcel(x.cerrado_en) : 'Abierto') },
-        ...['efectivo', 'tarjeta', 'nequi', 'transferencia', 'daviplata', 'otro'].map((m) => ({ titulo: metodoNombre[m].toLowerCase(), valor: (x) => x.pagos?.[m] || 0 })),
-        { titulo: 'total_cobrado', valor: 'total_cobrado' }, { titulo: 'cuentas_cerradas', valor: 'cuentas_cerradas' },
-        { titulo: 'efectivo_esperado', valor: 'efectivo_esperado' }, { titulo: 'efectivo_entregado', valor: 'efectivo_contado' }, { titulo: 'diferencia', valor: 'diferencia' },
-        { titulo: 'cerro', valor: 'cerrado_por' }, { titulo: 'notas', valor: 'notas' },
-      ]),
+      cargar: async () => {
+        const filas = await llamar('bpos_turnos_cajero', rangoArgs);
+        return {
+          base: 'turnos-cajeros', filas,
+          cols: [
+            { titulo: 'turno', valor: 'numero' }, { titulo: 'caja', valor: 'caja' }, { titulo: 'cajero', valor: 'cajero' },
+            { titulo: 'desde', valor: (x) => fechaExcel(x.abierto_en) }, { titulo: 'hasta', valor: (x) => (x.cerrado_en ? fechaExcel(x.cerrado_en) : 'Abierto') },
+            ...['efectivo', 'tarjeta', 'nequi', 'transferencia', 'daviplata', 'otro'].map((m) => ({ titulo: metodoNombre[m].toLowerCase(), valor: (x) => x.pagos?.[m] || 0 })),
+            { titulo: 'total_cobrado', valor: 'total_cobrado' }, { titulo: 'cuentas_cerradas', valor: 'cuentas_cerradas' },
+            { titulo: 'efectivo_esperado', valor: 'efectivo_esperado' }, { titulo: 'efectivo_entregado', valor: 'efectivo_contado' }, { titulo: 'diferencia', valor: 'diferencia' },
+            { titulo: 'cerro', valor: 'cerrado_por' }, { titulo: 'notas', valor: 'notas' },
+          ],
+          kpis: [
+            { t: 'Turnos', v: num(filas.length) }, { t: 'Total cobrado', v: pesos(suma(filas, 'total_cobrado')) },
+            { t: 'Diferencias de efectivo', v: pesos(suma(filas, 'diferencia')), mal: suma(filas, 'diferencia') < 0 },
+          ],
+          grafica: { titulo: 'Cobrado por cajero', tipo: 'ranking', filas: agrupar(filas, (x) => x.cajero, (x) => x.total_cobrado) },
+        };
+      },
     },
     {
       id: 'cancelaciones', titulo: 'Cancelaciones y anulaciones', desc: 'Pre-cuentas canceladas sin pagar y comprobantes anulados, con motivo.',
-      fn: async () => guardar('cancelaciones', await llamar('bpos_cancelaciones', rangoArgs), [
-        { titulo: 'fecha', valor: (x) => fechaExcel(x.creado_en) }, { titulo: 'caja', valor: 'caja' }, { titulo: 'tipo', valor: (x) => TIPO_CANCEL[x.tipo] },
-        { titulo: 'cuenta', valor: 'cuenta' }, { titulo: 'productos', valor: (x) => (x.items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ') },
-        { titulo: 'valor', valor: 'valor' }, { titulo: 'abonos_devueltos', valor: 'abonos' }, { titulo: 'usuario', valor: 'por' }, { titulo: 'motivo', valor: 'motivo' },
-      ]),
+      cargar: async () => {
+        const filas = await llamar('bpos_cancelaciones', rangoArgs);
+        return {
+          base: 'cancelaciones', filas,
+          cols: [
+            { titulo: 'fecha', valor: (x) => fechaExcel(x.creado_en) }, { titulo: 'caja', valor: 'caja' }, { titulo: 'tipo', valor: (x) => TIPO_CANCEL[x.tipo] },
+            { titulo: 'cuenta', valor: 'cuenta' }, { titulo: 'productos', valor: (x) => (x.items || []).map((i) => `${num(i.cantidad)} ${i.nombre}`).join(', ') },
+            { titulo: 'valor', valor: 'valor' }, { titulo: 'abonos_devueltos', valor: 'abonos' }, { titulo: 'usuario', valor: 'por' }, { titulo: 'motivo', valor: 'motivo' },
+          ],
+          kpis: [{ t: 'Cancelaciones y anulaciones', v: num(filas.length) }, { t: 'Valor', v: pesos(suma(filas, 'valor')) }],
+          grafica: { titulo: 'Por usuario', tipo: 'ranking', filas: agrupar(filas, (x) => x.por, (x) => x.valor) },
+        };
+      },
     },
     {
       id: 'inventario', titulo: 'Inventario valorizado (hoy)', desc: 'Existencias, costo y valor a costo de cada producto con control de inventario.', sinRango: true,
-      fn: async () => guardar('inventario', catalogo.productos.filter((p) => p.controla_stock), [
-        { titulo: 'codigo', valor: 'codigo' }, { titulo: 'producto', valor: 'nombre' }, { titulo: 'existencias', valor: (x) => dec(x.stock) },
-        { titulo: 'minimo', valor: (x) => dec(x.stock_minimo) }, { titulo: 'costo', valor: 'costo' }, { titulo: 'valor_a_costo', valor: (x) => Math.round(Number(x.stock) * x.costo) },
-        { titulo: 'precio_venta', valor: 'precio' }, { titulo: 'activo', valor: (x) => (x.activo ? 'Sí' : 'No') },
-      ]),
+      cargar: async () => {
+        const filas = catalogo.productos.filter((p) => p.controla_stock);
+        const valor = (x) => Math.round(Number(x.stock) * x.costo);
+        const bajos = filas.filter((p) => p.activo && Number(p.stock) <= Number(p.stock_minimo || 0));
+        return {
+          base: 'inventario', filas,
+          cols: [
+            { titulo: 'codigo', valor: 'codigo' }, { titulo: 'producto', valor: 'nombre' }, { titulo: 'existencias', valor: (x) => dec(x.stock) },
+            { titulo: 'minimo', valor: (x) => dec(x.stock_minimo) }, { titulo: 'costo', valor: 'costo' }, { titulo: 'valor_a_costo', valor },
+            { titulo: 'precio_venta', valor: 'precio' }, { titulo: 'activo', valor: (x) => (x.activo ? 'Sí' : 'No') },
+          ],
+          kpis: [
+            { t: 'Productos con inventario', v: num(filas.length) }, { t: 'Valor a costo', v: pesos(suma(filas, valor)) },
+            { t: 'En o bajo el mínimo', v: num(bajos.length), mal: bajos.length > 0 },
+          ],
+          grafica: { titulo: 'Mayor valor en inventario', tipo: 'ranking', filas: agrupar(filas.filter((x) => valor(x) > 0), (x) => x.nombre, valor, 10) },
+        };
+      },
     },
     {
       id: 'clientes', titulo: 'Clientes', desc: 'Base de clientes con documento, teléfono, correo y cumpleaños.', sinRango: true,
-      fn: async () => guardar('clientes', (await llamar('bpos_clientes', { p_limite: 20000 })).clientes || [], [
-        { titulo: 'nombre', valor: 'nombre' }, { titulo: 'apellido', valor: 'apellido' }, { titulo: 'documento', valor: 'documento' },
-        { titulo: 'telefono', valor: 'telefono' }, { titulo: 'correo', valor: 'email' }, { titulo: 'fecha_nacimiento', valor: 'fecha_nacimiento' }, { titulo: 'origen', valor: 'origen' },
-      ]),
+      cargar: async () => {
+        const filas = (await llamar('bpos_clientes', { p_limite: 20000 })).clientes || [];
+        const ORIGEN = { pos: 'POS', padel_manager: 'Padel Manager', reserva: 'Reservas', siigo: 'Siigo' };
+        return {
+          base: 'clientes', filas,
+          cols: [
+            { titulo: 'nombre', valor: 'nombre' }, { titulo: 'apellido', valor: 'apellido' }, { titulo: 'documento', valor: 'documento' },
+            { titulo: 'telefono', valor: 'telefono' }, { titulo: 'correo', valor: 'email' }, { titulo: 'fecha_nacimiento', valor: 'fecha_nacimiento' }, { titulo: 'origen', valor: 'origen' },
+          ],
+          kpis: [
+            { t: 'Clientes', v: num(filas.length) }, { t: 'Con teléfono', v: num(contar(filas, (x) => x.telefono)) },
+            { t: 'Con correo', v: num(contar(filas, (x) => x.email)) }, { t: 'Con documento', v: num(contar(filas, (x) => x.documento)) },
+          ],
+          grafica: { titulo: 'Clientes por origen', tipo: 'ranking', formato: num, filas: agrupar(filas, (x) => ORIGEN[x.origen] || x.origen, () => 1) },
+        };
+      },
     },
   ];
 
-  const correr = async (inf) => {
-    setOcupado(inf.id);
-    try { await inf.fn(); } catch { /* el aviso ya salió */ } finally { setOcupado(null); }
+  const bajar = (inf, d) => {
+    if (!d.filas.length) { avisar('No hay datos en ese periodo.'); return; }
+    descargar(archivo(d.base), escribirCsv(d.filas, d.cols));
   };
+  const cargarInforme = async (inf) => {
+    setOcupado(inf.id);
+    try { return await inf.cargar(); } catch { return null; /* el aviso ya salió */ } finally { setOcupado(null); }
+  };
+  const ver = async (inf) => {
+    const d = await cargarInforme(inf);
+    if (d) {
+      setVista({ id: inf.id, datos: d, desde, hasta });
+      requestAnimationFrame(() => document.querySelector('.vista-informe')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    }
+  };
+  const descargarDirecto = async (inf) => {
+    const d = vista?.id === inf.id && vista.desde === desde && vista.hasta === hasta ? vista.datos : await cargarInforme(inf);
+    if (d) bajar(inf, d);
+  };
+  // Si cambian las fechas con un informe abierto, se vuelve a cargar con el periodo nuevo.
+  useEffect(() => {
+    if (!vista || (vista.desde === desde && vista.hasta === hasta)) return;
+    const inf = INFORMES.find((i) => i.id === vista.id);
+    if (inf) cargarInforme(inf).then((d) => d && setVista({ id: inf.id, datos: d, desde, hasta }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desde, hasta]);
+  const abierto = vista && INFORMES.find((i) => i.id === vista.id);
 
   return (
-    <section className="tarjeta">
-      <h3 style={{ marginBottom: 4 }}>Informes para descargar</h3>
-      <p className="peq suave" style={{ marginTop: 0 }}>Se descargan como CSV y abren en Excel o Google Sheets. Usan las fechas de arriba ({fechaCorta(desde)} – {fechaCorta(hasta)}).</p>
-      <div className="informes">
-        {INFORMES.map((inf) => (
-          <div className="informe" key={inf.id}>
-            <div><b>{inf.titulo}</b>{inf.sinRango && <span className="etiqueta" style={{ marginLeft: 6 }}>Al día de hoy</span>}<div className="peq suave">{inf.desc}</div></div>
-            <button className="btn chico" disabled={ocupado === inf.id} onClick={() => correr(inf)}>{ocupado === inf.id ? 'Preparando…' : 'Descargar'}</button>
-          </div>
-        ))}
-      </div>
-    </section>
+    <div style={{ display: 'grid', gap: 12 }}>
+      {abierto && (
+        <VistaInforme key={`${vista.id}-${vista.desde}-${vista.hasta}`} inf={abierto} datos={vista.datos} desde={vista.desde} hasta={vista.hasta}
+          onDescargar={() => bajar(abierto, vista.datos)} onCerrar={() => setVista(null)} />
+      )}
+      <section className="tarjeta">
+        <h3 style={{ marginBottom: 4 }}>Informes</h3>
+        <p className="peq suave" style={{ marginTop: 0 }}>«Ver» muestra las cifras, una gráfica y la tabla antes de descargar. El archivo es CSV y abre en Excel o Google Sheets. Usan las fechas de arriba ({fechaCorta(desde)} – {fechaCorta(hasta)}).</p>
+        <div className="informes">
+          {INFORMES.map((inf) => (
+            <div className={`informe${vista?.id === inf.id ? ' activo' : ''}`} key={inf.id}>
+              <div><b>{inf.titulo}</b>{inf.sinRango && <span className="etiqueta" style={{ marginLeft: 6 }}>Al día de hoy</span>}<div className="peq suave">{inf.desc}</div></div>
+              <div className="fila" style={{ flexWrap: 'nowrap' }}>
+                <button className="btn chico" disabled={ocupado === inf.id} onClick={() => ver(inf)}>{ocupado === inf.id ? 'Cargando…' : 'Ver'}</button>
+                <button className="btn chico fantasma" disabled={ocupado === inf.id} onClick={() => descargarDirecto(inf)}>Descargar</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
   );
 }

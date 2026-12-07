@@ -496,6 +496,7 @@ function Importar({ ultima, onListo }) {
                     <td className="n">{n(ventasNube.length)} · {pesosC(ventasNube.reduce((a, v) => a + v.total, 0))}</td></tr>}
                   <tr><td>Compras (proveedores, mercancía y activos)</td><td className="n">{n(c.compras.length)} · {pesos(c.resumen.total_compras)}</td></tr>
                   <tr><td>&nbsp;&nbsp;de ellas, quedan por pagar</td><td className="n">{n(c.resumen.por_pagar)} · {pesos(c.resumen.total_por_pagar)}</td></tr>
+                  {c.resumen.inversiones > 0 && <tr><td>&nbsp;&nbsp;de ellas, inversiones (activos: no restan en el Resultado)</td><td className="n">{n(c.resumen.inversiones)} · {pesos(c.resumen.total_inversiones)}</td></tr>}
                   {Object.entries(c.resumen.por_categoria).sort((a, b) => b[1] - a[1]).map(([k, v]) => (
                     <tr key={k}><td>Gastos: {CATEGORIA_GASTO[k] || k}</td><td className="n">{pesos(v)}</td></tr>
                   ))}

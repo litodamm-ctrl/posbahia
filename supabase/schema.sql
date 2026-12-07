@@ -428,6 +428,11 @@ alter table public.bpos_gastos add column if not exists siigo_ref text;
 alter table public.bpos_compras add column if not exists siigo_ref text;
 create unique index if not exists bpos_gastos_siigo_ref on public.bpos_gastos (siigo_ref) where siigo_ref is not null;
 create unique index if not exists bpos_compras_siigo_ref on public.bpos_compras (siigo_ref) where siigo_ref is not null;
+-- v9.1: inversiones (la cancha, muebles, equipos): se registran como compra pero no restan en el Resultado.
+-- editada_en: la compra se corrigió en la app; importar de Siigo otra vez ya no le cambia fecha, proveedor ni inversión.
+alter table public.bpos_compras add column if not exists inversion boolean not null default false;
+alter table public.bpos_compras add column if not exists editada_en timestamptz;
+update public.bpos_compras set pagada_en = fecha where siigo_ref is not null and pagada and pagada_en is null;
 
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
@@ -2622,6 +2627,8 @@ declare
   v_ref text := nullif(left(btrim(coalesce(p->>'referencia', '')), 80), '');
   v_notas text := nullif(left(btrim(coalesce(p->>'notas', '')), 300), '');
   v_medio text := coalesce(nullif(p->>'medio', ''), 'transferencia');
+  v_inv boolean;
+  v_pagada_en date;
   v_desc bigint;
   v_imp bigint;
   v_sub bigint := 0;
@@ -2639,6 +2646,8 @@ begin
     v_vence := nullif(p->>'vence', '')::date;
     v_desc := coalesce(nullif(p->>'descuento', '')::bigint, 0);
     v_imp := coalesce(nullif(p->>'impuestos', '')::bigint, 0);
+    v_inv := nullif(p->>'inversion', '')::boolean;
+    v_pagada_en := nullif(p->>'pagada_en', '')::date;
   exception when others then raise exception 'Revisa la fecha y los valores de la factura.';
   end;
   if v_fecha < date '2020-01-01' or v_fecha > v_hoy + 1 then raise exception 'Revisa la fecha de la factura.'; end if;
@@ -2657,9 +2666,22 @@ begin
     select * into x from public.bpos_compras where id = v_id for update;
     if not found then raise exception 'Compra no encontrada.'; end if;
     if x.anulado then raise exception 'Esa compra está anulada.'; end if;
+    -- Fecha del pago: se puede corregir si no salió de la caja; nunca antes de la fecha de la factura.
+    if x.pagada and x.mov_caja_id is not null then
+      if v_fecha > x.pagada_en then raise exception 'Se pagó con la caja el %: la factura no puede ser de una fecha posterior.', to_char(x.pagada_en, 'DD/MM/YYYY'); end if;
+      v_pagada_en := x.pagada_en;
+    elsif x.pagada then
+      if v_pagada_en is not null and (v_pagada_en < v_fecha or v_pagada_en > v_hoy) then
+        raise exception 'Revisa la fecha del pago: no puede ser antes de la factura ni después de hoy.';
+      end if;
+      v_pagada_en := greatest(coalesce(v_pagada_en, x.pagada_en, v_fecha), v_fecha);
+    else
+      v_pagada_en := null;
+    end if;
     update public.bpos_compras
        set fecha = v_fecha, proveedor = v_prov, proveedor_nit = v_nit, factura = v_fact, referencia = v_ref, notas = v_notas,
-           vence = case when pagada then null else v_vence end
+           vence = case when pagada then null else v_vence end, inversion = coalesce(v_inv, inversion),
+           pagada_en = case when pagada then v_pagada_en else pagada_en end, editada_en = now()
      where id = v_id;
     perform public.bpos__aud(v_uid, 'editar_compra', null, jsonb_build_object('compra', v_id, 'antes', to_jsonb(x)));
     return public.bpos__compra_json(v_id);
@@ -2706,11 +2728,11 @@ begin
                'Compra · ' || v_prov || coalesce(' · Fact. ' || v_fact, ''));
   end if;
   insert into public.bpos_compras (fecha, proveedor, proveedor_nit, factura, subtotal, descuento, impuestos, total, medio,
-                                   pagada, vence, pagada_en, pago_medio, referencia, notas, mov_caja_id, creado_por)
+                                   pagada, vence, pagada_en, pago_medio, referencia, notas, mov_caja_id, creado_por, inversion)
   values (v_fecha, v_prov, v_nit, v_fact, v_sub, v_desc, v_imp, v_total, v_medio,
           v_medio <> 'credito', case when v_medio = 'credito' then v_vence end,
           case when v_medio <> 'credito' then v_fecha end, case when v_medio <> 'credito' then v_medio end,
-          v_ref, v_notas, v_mov, v_uid)
+          v_ref, v_notas, v_mov, v_uid, coalesce(v_inv, false))
   returning id into v_id;
   insert into public.bpos_compras_items (compra_id, producto_id, descripcion, cantidad, empaque, costo_unit, total, orden)
   select v_id, producto_id, descripcion, cantidad, empaque, costo_unit, total, n from pg_temp.bpos_tmp_compra;
@@ -2807,7 +2829,8 @@ begin
     'desde', p_desde, 'hasta', p_hasta,
     'compras', coalesce((select jsonb_agg(public.bpos__compra_json(c.id) order by c.fecha desc, c.numero desc)
                            from public.bpos_compras c where c.fecha between p_desde and p_hasta), '[]'::jsonb),
-    'total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and fecha between p_desde and p_hasta),
+    'total', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and not inversion and fecha between p_desde and p_hasta),
+    'inversiones', (select coalesce(sum(total), 0) from public.bpos_compras where not anulado and inversion and fecha between p_desde and p_hasta),
     'impuestos', (select coalesce(sum(impuestos), 0) from public.bpos_compras where not anulado and fecha between p_desde and p_hasta),
     'por_proveedor', coalesce((select jsonb_agg(x order by x.total desc) from (
                        select proveedor, max(proveedor_nit) as nit, count(*) as facturas, sum(total)::bigint as total
@@ -2834,6 +2857,7 @@ declare
   v_inc bigint;
   v_ventas bigint := (v_rep->>'ventas_netas')::bigint;
   v_compras bigint;
+  v_inversiones bigint;
   v_gastos bigint;
   v_sg record;
   v_sg_ventas bigint;
@@ -2856,7 +2880,9 @@ begin
      and s.fecha < (p_hasta + 1)::timestamp at time zone 'America/Bogota';
   v_sg_ventas := v_sg.total - v_sg.propinas;
   v_sg_imp := v_sg.inc + v_sg.iva;
-  select coalesce(sum(total), 0) into v_compras from public.bpos_compras where not anulado and fecha between p_desde and p_hasta;
+  -- Las inversiones (activos) no son costo del periodo: se muestran aparte y no restan en el resultado.
+  select coalesce(sum(total) filter (where not inversion), 0), coalesce(sum(total) filter (where inversion), 0)
+    into v_compras, v_inversiones from public.bpos_compras where not anulado and fecha between p_desde and p_hasta;
   select coalesce(sum(valor), 0) into v_gastos from public.bpos_gastos where not anulado and fecha between p_desde and p_hasta;
   return jsonb_build_object(
     'desde', p_desde, 'hasta', p_hasta, 'cuentas', (v_rep->>'cuentas')::int,
@@ -2870,7 +2896,7 @@ begin
                                   'credito', nullif(v_sg.credito, 0)))),
     'propinas', (v_rep->>'propinas')::bigint, 'descuentos', (v_rep->>'descuentos')::bigint,
     'por_metodo', v_rep->'por_metodo',
-    'compras', v_compras, 'gastos', v_gastos,
+    'compras', v_compras, 'inversiones', v_inversiones, 'gastos', v_gastos,
     'gastos_por_categoria', coalesce((select jsonb_object_agg(categoria, v) from (
                               select categoria, sum(valor)::bigint as v from public.bpos_gastos
                                where not anulado and fecha between p_desde and p_hasta group by categoria) x), '{}'::jsonb),
@@ -3315,10 +3341,10 @@ begin
            left(regexp_replace(btrim(x.proveedor), '\s+', ' ', 'g'), 150) as proveedor,
            left(public.bpos__doc(x.proveedor_nit), 30) as nit, nullif(left(btrim(coalesce(x.factura, '')), 60), '') as factura,
            greatest(round(coalesce(x.impuestos, 0)), 0)::bigint as impuestos, round(x.total)::bigint as total,
-           coalesce(x.pagada, true) as pagada, x.vence::date as vence,
+           coalesce(x.pagada, true) as pagada, x.vence::date as vence, coalesce(x.inversion, false) as inversion,
            case when jsonb_typeof(x.items) = 'array' and jsonb_array_length(x.items) > 0 then x.items end as items
       from jsonb_to_recordset(p_filas) as x(ref text, fecha text, proveedor text, proveedor_nit text, factura text,
-                                           impuestos numeric, total numeric, pagada boolean, vence text, items jsonb)
+                                           impuestos numeric, total numeric, pagada boolean, vence text, inversion boolean, items jsonb)
      order by btrim(x.ref)
   loop
     v_n := v_n + 1;
@@ -3326,24 +3352,37 @@ begin
     v_imp := least(r.impuestos, v_total);
     v_items := coalesce(r.items, jsonb_build_array(jsonb_build_object(
                  'descripcion', 'Factura ' || coalesce(r.factura, r.ref), 'cantidad', 1, 'costo_unit', v_total, 'total', v_total)));
-    select id, fecha, proveedor, proveedor_nit, factura, impuestos, total, pagada, vence into v_ant
+    select id, fecha, proveedor, proveedor_nit, factura, impuestos, total, pagada, vence, inversion, editada_en into v_ant
       from public.bpos_compras where siigo_ref = r.ref;
     if v_ant.id is null then
       insert into public.bpos_compras (fecha, proveedor, proveedor_nit, factura, subtotal, descuento, impuestos, total, medio,
-                                       pagada, vence, pago_medio, referencia, notas, creado_por, siigo_ref)
+                                       pagada, vence, pagada_en, pago_medio, referencia, notas, creado_por, siigo_ref, inversion)
       values (r.fecha, r.proveedor, r.nit, r.factura, v_total - v_imp, 0, v_imp, v_total,
               case when r.pagada then 'otro' else 'credito' end, r.pagada, case when r.pagada then null else r.vence end,
-              case when r.pagada then 'otro' end, 'Siigo ' || r.ref, 'Importada de Siigo Nube', v_uid, r.ref)
+              case when r.pagada then r.fecha end, case when r.pagada then 'otro' end, 'Siigo ' || r.ref, 'Importada de Siigo Nube',
+              v_uid, r.ref, r.inversion)
       returning id into v_id;
       v_nuevas := v_nuevas + 1;
-    elsif (v_ant.fecha, v_ant.proveedor, v_ant.proveedor_nit, v_ant.factura, v_ant.impuestos, v_ant.total, v_ant.pagada, v_ant.vence)
-          is distinct from (r.fecha, r.proveedor, r.nit, r.factura, v_imp, v_total, r.pagada, case when r.pagada then null else r.vence end) then
+    elsif v_ant.editada_en is not null then
+      -- Corregida en la app: Siigo solo puede marcarla pagada; lo demás queda como lo dejaron aquí.
+      if r.pagada and not v_ant.pagada then
+        update public.bpos_compras
+           set pagada = true, vence = null, pagada_en = coalesce(pagada_en, fecha), pago_medio = 'otro',
+               medio = case when medio = 'credito' then 'otro' else medio end
+         where id = v_ant.id;
+        v_cambiadas := v_cambiadas + 1;
+      end if;
+      continue;
+    elsif (v_ant.fecha, v_ant.proveedor, v_ant.proveedor_nit, v_ant.factura, v_ant.impuestos, v_ant.total, v_ant.pagada, v_ant.vence, v_ant.inversion)
+          is distinct from (r.fecha, r.proveedor, r.nit, r.factura, v_imp, v_total, r.pagada or v_ant.pagada,
+                            case when r.pagada or v_ant.pagada then null else r.vence end, r.inversion) then
       v_id := v_ant.id;
       update public.bpos_compras
          set fecha = r.fecha, proveedor = r.proveedor, proveedor_nit = r.nit, factura = r.factura, subtotal = v_total - v_imp,
-             impuestos = v_imp, total = v_total,
+             impuestos = v_imp, total = v_total, inversion = r.inversion,
              medio = case when r.pagada and medio = 'credito' and pago_medio is null then 'otro' else medio end,
              pagada = r.pagada or pagada, vence = case when r.pagada or pagada then vence else r.vence end,
+             pagada_en = case when r.pagada and not pagada then coalesce(pagada_en, r.fecha) else pagada_en end,
              pago_medio = case when r.pagada and not pagada then 'otro' else pago_medio end
        where id = v_id;
       delete from public.bpos_compras_items where compra_id = v_id;

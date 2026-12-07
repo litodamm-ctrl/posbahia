@@ -387,6 +387,27 @@ tr.inactivo td { opacity: .5; }
 .informes { display: grid; gap: 0; }
 .informe { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--linea); }
 .informe:first-child { border-top: 0; }
+.informe.activo { background: #f6f9e6; margin: 0 -16px; padding: 10px 16px; }
+/* Vista previa de un informe: cifras, gráfica y tabla antes de descargar */
+.vista-informe h4 { font-size: 14px; }
+.vista-informe .kpis { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.vista-informe .kpis .tarjeta { box-shadow: none; background: var(--arena); border-color: transparent; padding: 12px; }
+.vista-informe .kpis .tarjeta b { font-size: clamp(18px, 2.4vw, 24px); overflow-wrap: anywhere; }
+.vista-tabla { max-height: 420px; overflow: auto; border: 1px solid var(--linea); border-radius: 8px; }
+.vista-tabla table { font-size: 13px; }
+.vista-tabla th { position: sticky; top: 0; background: var(--papel); z-index: 1; white-space: nowrap; }
+.vista-tabla td { white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.columnas { display: grid; gap: 6px; }
+.columnas .col-dato { min-height: 1.4em; font-variant-numeric: tabular-nums; }
+.columnas .col-area { display: flex; align-items: flex-end; gap: 2px; height: 160px; border-bottom: 1px solid var(--linea-2); }
+.columnas .col-area.muchas { gap: 0; }
+.columnas .col { flex: 1 1 0; min-width: 1px; height: 100%; display: flex; align-items: flex-end; padding: 0 1px; cursor: default; outline: none; }
+.columnas .col-area.muchas .col { padding: 0; }
+.columnas .col i { display: block; width: 100%; min-height: 1px; background: var(--bahia-3); border-radius: 4px 4px 0 0; }
+.columnas .col-area.muchas .col i { border-radius: 1px 1px 0 0; }
+.columnas .col:hover i, .columnas .col.on i, .columnas .col:focus-visible i { background: var(--bahia); }
+.columnas .col:focus-visible { box-shadow: inset 0 -3px 0 var(--bola-osc); }
+.columnas .col-eje { display: flex; justify-content: space-between; color: var(--suave); font-size: 12px; }
 
 .kpis.seis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @media (max-width: 760px) { .kpis.seis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

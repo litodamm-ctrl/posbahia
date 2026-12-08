@@ -142,6 +142,25 @@ test('facturas de la DIAN: lo ya registrado (Siigo o a mano) no se guarda otra v
     { cufe: cufe(10), tipo: 'factura', numero: 'A-2', folio: '1002', fecha: '2026-12-06', nit: '890903939', nombre: 'POSTOBON S.A', total: 950000 },
   ];
   assert.deepEqual((await rpc('bpos_dian_revisar', { p_docs: dobles })).docs.map((d) => d.estado), ['posible', 'nueva']);
+
+  // Siigo guarda la factura del proveedor con sus últimos 4 dígitos («FC7538-500») y con la fecha en que se digitó,
+  // a veces semanas después: con el mismo NIT y el mismo valor ya está registrada.
+  await rpc('bpos_siigo_importar_compras', { p_filas: [
+    { ref: 'FC-1-500|890903939', fecha: '2026-09-22', proveedor: 'POSTOBON S.A', proveedor_nit: '890903939', factura: 'FC7538-500', total: 1274654, pagada: true },
+    { ref: 'FC-1-507|890903939', fecha: '2026-11-17', proveedor: 'POSTOBON S.A', proveedor_nit: '890903939', factura: 'FC3205-507', total: 948499, pagada: true },
+    { ref: 'FC-1-506|890903858', fecha: '2026-11-17', proveedor: 'INDUSTRIA NACIONAL DE GASEOSA SAS.', proveedor_nit: '890903858', factura: 'FC6069-506', total: 799404, pagada: true },
+    { ref: 'FC-1-501|900555444', fecha: '2026-09-22', proveedor: 'INVERSIONES P&P', proveedor_nit: '900555444', factura: 'FC3959-501', total: 652800, pagada: true },
+  ] });
+  const deSiigo = [
+    { cufe: cufe(11), tipo: 'factura', numero: 'CG081517538', folio: '081517538', fecha: '2026-09-08', nit: '890903939', nombre: 'POSTOBON S.A.', total: 1274799 },
+    { cufe: cufe(12), tipo: 'factura', numero: 'CG081573205', folio: '081573205', fecha: '2026-09-22', nit: '890903939', nombre: 'POSTOBON S.A.', total: 948499 },
+    { cufe: cufe(13), tipo: 'factura', numero: 'FVCN2200000', folio: '2200000', fecha: '2026-10-10', nit: '890903858', nombre: 'INDUSTRIA NACIONAL DE GASEOSAS', total: 799700 },
+    { cufe: cufe(14), tipo: 'factura', numero: 'CG081999999', folio: '081999999', fecha: '2026-09-10', nit: '890903939', nombre: 'POSTOBON S.A.', total: 500000 },
+    { cufe: cufe(15), tipo: 'factura', numero: 'FEPL13959', folio: '13959', fecha: '2026-09-03', nit: '900555444', nombre: 'INVERSIONES P&P', total: 326400 },
+  ];
+  const revSiigo = (await rpc('bpos_dian_revisar', { p_docs: deSiigo })).docs;
+  assert.deepEqual(revSiigo.map((d) => d.estado), ['registrada', 'registrada', 'posible', 'nueva', 'posible']);
+  assert.match(revSiigo[4].motivo, /número, pero otro valor/); // en Siigo quedó por el doble
   assert.deepEqual(paraServidor({ ...docs[0], tipo_texto: 'x', estado: 'Aprobado' }), docs[0]);
 });
 

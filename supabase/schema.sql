@@ -3706,8 +3706,8 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 
 -- Para cada documento de la DIAN, la compra o gasto que ya lo tiene (o puede tenerlo), de la coincidencia más segura a la
--- menos: 1 mismo proveedor, número y valor; 2 mismo proveedor y número con otro valor; 3 mismo proveedor y valor, fecha
--- cercana; 4 registrado sin NIT con el mismo valor y fecha cercana. Cada documento y cada compra o gasto se usa una vez.
+-- menos: 1 mismo proveedor, número (o sus últimos 4 dígitos) y valor; 2 mismo proveedor y número con otro valor; 3 mismo
+-- proveedor y valor, fecha cercana (hasta 60 días después en lo registrado); 4 registrado sin NIT con el mismo valor y fecha cercana. Cada documento y cada compra o gasto se usa una vez.
 -- Los NIT se cruzan por igualdad (con y sin dígito de verificación) para que sea rápido con miles de documentos.
 create or replace function public.bpos__dian_coincidencias(p_docs jsonb)
 returns table (ord bigint, nivel int, grupo text, ids uuid[], tipo text, etiqueta text, fecha date, total numeric, nombre text)
@@ -3737,7 +3737,12 @@ begin
       select d.ord, k.grupo, k.ids, k.tipo, k.etiqueta, k.fecha, k.total, k.nombre,
              case when length(d.folio) >= 3 and k.numeros ~ ('(^|[^0-9])0*' || d.folio || '([^0-9]|$)')
                     then case when abs(k.total - d.total) <= greatest(100, d.total * 0.02) then 1 else 2 end
-                  when abs(k.total - d.total) <= 100 and abs(k.fecha - d.fecha) <= 20 then 3 end as nivel,
+                  -- Siigo guarda la factura del proveedor con sus últimos 4 dígitos («FC7538-500» por CG081517538).
+                  when length(d.folio) > 4 and k.numeros ~ ('(^|[^0-9])' || right(d.folio, 4) || '([^0-9]|$)')
+                       and (abs(k.total - d.total) <= greatest(100, d.total * 0.02) or (k.fecha - d.fecha) between -20 and 60)
+                    then case when abs(k.total - d.total) <= greatest(100, d.total * 0.02) then 1 else 2 end
+                  -- Siigo fecha la compra el día que se digitó: puede ser semanas después de la factura.
+                  when abs(k.total - d.total) <= greatest(100, d.total * 0.0005) and (k.fecha - d.fecha) between -20 and 60 then 3 end as nivel,
              abs(k.total - d.total) as dt, abs(k.fecha - d.fecha) as df
         from pares p join d on d.ord = p.ord join k on k.grupo = p.grupo
     ), sin_nit as (

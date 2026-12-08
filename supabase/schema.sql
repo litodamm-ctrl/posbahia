@@ -4002,7 +4002,7 @@ begin
   values (1, v_sol.clave_hash, v_sol.cuenta, v_uid, now(), null, 0)
   on conflict (id) do update set clave_hash = excluded.clave_hash, cuenta = excluded.cuenta, creado_por = excluded.creado_por,
                                  creado_en = excluded.creado_en, ultimo_envio = null, envios = 0;
-  delete from public.bpos_dian_correo_solicitudes;
+  delete from public.bpos_dian_correo_solicitudes where codigo is not null; -- PostgREST exige WHERE (pg_safeupdate)
   perform public.bpos__aud(v_uid, 'dian_correo_aprobar', null, jsonb_build_object('codigo', v_sol.codigo, 'cuenta', v_sol.cuenta));
   return jsonb_build_object('conectado', true, 'cuenta', v_sol.cuenta);
 end $$;
@@ -4012,7 +4012,7 @@ returns jsonb language plpgsql security definer set search_path = public, pg_tem
 declare
   v_uid uuid := public.bpos__exigir(true);
 begin
-  delete from public.bpos_dian_correo;
+  delete from public.bpos_dian_correo where id = 1;
   perform public.bpos__aud(v_uid, 'dian_correo_desconectar', null, '{}'::jsonb);
   return jsonb_build_object('conectado', false);
 end $$;
@@ -4055,7 +4055,7 @@ begin
     returning 1
   )
   select count(*)::int into v_nuevas from ins;
-  update public.bpos_dian_correo set ultimo_envio = now(), envios = envios + 1;
+  update public.bpos_dian_correo set ultimo_envio = now(), envios = envios + 1 where id = 1;
   return jsonb_build_object('recibidas', v_nuevas, 'repetidas', v_total - v_nuevas);
 end $$;
 

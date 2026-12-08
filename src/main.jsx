@@ -5,6 +5,18 @@ import './styles.css';
 
 createRoot(document.getElementById('root')).render(<StrictMode><App /></StrictMode>);
 
+// Al publicar una versión nueva, una pestaña que seguía abierta con la anterior pide pantallas que ya no existen
+// («Failed to fetch dynamically imported module»): con internet, se recarga sola una vez para tomar la versión nueva.
+window.addEventListener('vite:preloadError', (e) => {
+  if (!navigator.onLine) return;
+  let ultima = 0;
+  try { ultima = Number(sessionStorage.getItem('bpos-recarga-version') || 0); } catch { /* sin almacenamiento */ }
+  if (Date.now() - ultima < 60000) return; // ya se intentó: que se vea el error
+  try { sessionStorage.setItem('bpos-recarga-version', String(Date.now())); } catch { /* sin almacenamiento */ }
+  e.preventDefault();
+  window.location.reload();
+});
+
 // La app queda guardada en el equipo para abrir sin internet (solo en la versión publicada).
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {

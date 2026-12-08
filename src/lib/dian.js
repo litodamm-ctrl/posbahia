@@ -1,6 +1,7 @@
 // Listado de «Documentos recibidos» de la DIAN (portal de facturación electrónica → Excel).
 // Columnas del portal: Tipo de documento, CUFE/CUDE, Folio, Prefijo, Fecha Emisión, Fecha Recepción, NIT Emisor,
 // Nombre Emisor, NIT Receptor, Nombre Receptor, IVA, ICA, IC, INC…, Total, Estado, Grupo (Recibido / Emitido).
+import { unzipSync, strFromU8 } from 'fflate';
 import { fechaCelda } from './hoja.js';
 import { parseNumero } from './format.js';
 
@@ -103,7 +104,7 @@ export function leerListadoDian(hojas, { nit = NIT_BAHIA } = {}) {
     const folio = limpio(celda(f, 'folio')).replace(/\.0+$/, '');
     docs.push({
       cufe, tipo, tipo_texto: tipoTexto || NOMBRE_TIPO[tipo], prefijo, folio,
-      numero: [prefijo, folio].filter(Boolean).join('-') || null,
+      numero: `${prefijo}${folio}` || null,
       fecha, nit: nitEmisor, nombre: limpio(celda(f, 'nombre')),
       iva: Math.round(Math.abs(valor(celda(f, 'iva')))), total: Math.round(Math.abs(valor(celda(f, 'total')))),
       estado: limpio(celda(f, 'estado')),
@@ -132,3 +133,93 @@ export function categoriaSugerida(nombre) {
 export const paraServidor = (d) => ({
   cufe: d.cufe, tipo: d.tipo, numero: d.numero, folio: d.folio, fecha: d.fecha, nit: d.nit, nombre: d.nombre, iva: d.iva, total: d.total,
 });
+
+// ---------------------------------------------------------------------
+// XML de la factura electrónica (el que llega al correo en un .zip, junto al PDF). Normalmente es un AttachedDocument
+// con la factura (Invoice, CreditNote o DebitNote) adentro en CDATA. Se lee con expresiones regulares para que sirva
+// igual en el navegador, en Node y en la función de Netlify.
+// ---------------------------------------------------------------------
+const desescapar = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+const entidades = (s) => s.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+const RAICES = [['Invoice', null], ['CreditNote', 'nota_credito'], ['DebitNote', 'nota_debito']];
+const NS = '(?:[\\w.-]+:)?';
+
+function bloques(xml, nombre) {
+  return [...String(xml || '').matchAll(new RegExp(`<${NS}${nombre}(?:\\s[^>]*)?>[\\s\\S]*?</${NS}${nombre}>`, 'g'))].map((m) => m[0]);
+}
+const bloque = (xml, nombre) => bloques(xml, nombre)[0] || '';
+const quitar = (xml, nombre) => xml.replace(new RegExp(`<${NS}${nombre}(?:\\s[^>]*)?>[\\s\\S]*?</${NS}${nombre}>`, 'g'), '');
+function etiqueta(xml, nombre) {
+  const m = String(xml || '').match(new RegExp(`<${NS}${nombre}(?:\\s[^>]*)?>([^<]*)</${NS}${nombre}>`));
+  return m ? limpio(entidades(desescapar(m[1]))) : '';
+}
+const cifra = (v) => { const n = Number(String(v || '').replace(/,/g, '')); return Number.isFinite(n) ? n : 0; };
+
+function documentoInterno(texto) {
+  const fuentes = [texto];
+  if (texto.includes('&lt;')) fuentes.push(desescapar(texto));
+  for (const f of fuentes) {
+    for (const [raiz, tipo] of RAICES) {
+      const m = f.match(new RegExp(`<(${NS})${raiz}[\\s>][\\s\\S]*?</\\1${raiz}>`));
+      if (m) return { xml: m[0], tipo };
+    }
+  }
+  return null;
+}
+
+const TEXTO_TIPO = { factura: 'Factura electrónica', equivalente: 'Documento equivalente POS', nota_credito: 'Nota crédito', nota_debito: 'Nota débito' };
+
+/**
+ * Lee el XML de un documento electrónico. Devuelve null si no es una factura, nota o tiquete POS.
+ * { cufe, tipo, tipo_texto, prefijo, folio, numero, fecha, nit, nombre, comercial, nit_receptor, iva, inc, total, lineas }
+ */
+export function leerXmlDian(texto) {
+  const interno = documentoInterno(String(texto || ''));
+  if (!interno) return null;
+  let x = interno.xml;
+  const prefijo = etiqueta(bloque(x, 'UBLExtensions'), 'Prefix').toUpperCase();
+  x = quitar(x, 'UBLExtensions');
+  const lineasXml = [...bloques(x, 'InvoiceLine'), ...bloques(x, 'CreditNoteLine'), ...bloques(x, 'DebitNoteLine')];
+  for (const t of ['InvoiceLine', 'CreditNoteLine', 'DebitNoteLine', 'BillingReference', 'DiscrepancyResponse', 'OrderReference']) x = quitar(x, t);
+  const codigo = etiqueta(x, 'InvoiceTypeCode');
+  const tipo = interno.tipo || (codigo === '20' ? 'equivalente' : ['05', '95'].includes(codigo) ? 'otro' : 'factura');
+  const numero = etiqueta(x, 'ID').toUpperCase();
+  const prov = bloque(x, 'AccountingSupplierParty');
+  const cli = bloque(x, 'AccountingCustomerParty');
+  const nitDe = (b) => digitos(etiqueta(bloque(b, 'PartyTaxScheme'), 'CompanyID') || etiqueta(bloque(b, 'PartyLegalEntity'), 'CompanyID')
+    || etiqueta(bloque(b, 'PartyIdentification'), 'ID'));
+  const nombre = etiqueta(prov, 'RegistrationName') || etiqueta(bloque(prov, 'PartyName'), 'Name');
+  const comercial = etiqueta(bloque(prov, 'PartyName'), 'Name');
+  const totales = bloque(x, 'LegalMonetaryTotal') || bloque(x, 'RequestedMonetaryTotal');
+  const impuestos = {};
+  for (const b of bloques(x, 'TaxTotal')) {
+    const id = etiqueta(bloque(b, 'TaxScheme'), 'ID');
+    impuestos[id] = (impuestos[id] || 0) + cifra(etiqueta(b, 'TaxAmount'));
+  }
+  const folio = prefijo && numero.startsWith(prefijo) ? numero.slice(prefijo.length) : (numero.match(/(\d+)\D*$/) || [])[1] || '';
+  return {
+    cufe: etiqueta(x, 'UUID').toLowerCase(), tipo, tipo_texto: TEXTO_TIPO[tipo] || 'Otro documento',
+    prefijo: prefijo || numero.slice(0, numero.length - folio.length), folio, numero: numero || null,
+    fecha: /^\d{4}-\d{2}-\d{2}$/.test(etiqueta(x, 'IssueDate')) ? etiqueta(x, 'IssueDate') : null,
+    nit: nitDe(prov), nombre, comercial: comercial && norm(comercial) !== norm(nombre) ? comercial : '', nit_receptor: nitDe(cli),
+    iva: Math.round(impuestos['01'] || 0), inc: Math.round(impuestos['04'] || 0),
+    total: Math.round(cifra(etiqueta(totales, 'PayableAmount'))),
+    lineas: lineasXml.slice(0, 40).map((l) => ({
+      descripcion: etiqueta(bloque(l, 'Item'), 'Description').slice(0, 120),
+      cantidad: cifra(etiqueta(l, 'InvoicedQuantity') || etiqueta(l, 'CreditedQuantity') || etiqueta(l, 'DebitedQuantity')),
+      valor: Math.round(cifra(etiqueta(l, 'LineExtensionAmount'))),
+    })),
+  };
+}
+
+/** ¿Es un documento que le emitieron a Bahía (y no uno que emitió Bahía)? */
+export const esRecibido = (d, nit = NIT_BAHIA) => Boolean(d && d.tipo !== 'otro' && d.cufe && d.fecha
+  && !d.nit.startsWith(digitos(nit)) && (!d.nit_receptor || d.nit_receptor.startsWith(digitos(nit))));
+
+const MAX_XML = 5 * 1024 * 1024;
+/** Los XML de un .zip (como llega al correo). */
+export function xmlsDeZip(bytes) {
+  const archivos = unzipSync(bytes, { filter: (f) => /\.xml$/i.test(f.name) && f.originalSize <= MAX_XML });
+  return Object.values(archivos).map((b) => strFromU8(b));
+}

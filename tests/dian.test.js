@@ -4,7 +4,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { prepararEsquema, crearRpc, DEMO_USUARIOS } from '../src/backends/pglite-core.js';
-import { leerListadoDian, tipoDian, categoriaSugerida, paraServidor } from '../src/lib/dian.js';
+import { zipSync, strToU8 } from 'fflate';
+import { leerListadoDian, tipoDian, categoriaSugerida, paraServidor, leerXmlDian, esRecibido, xmlsDeZip } from '../src/lib/dian.js';
+import { crearHandler } from '../src/server/facturas-correo-core.js';
+import { scriptCorreo } from '../src/lib/scriptCorreo.js';
 
 const shimSql = readFileSync(new URL('../src/backends/demo-shim.sql', import.meta.url), 'utf8');
 const schemaSql = readFileSync(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
@@ -35,9 +38,9 @@ test('listado de la DIAN: solo lo recibido, sin repetidos, con fecha, NIT, núme
   ] }];
   const r = leerListadoDian(hojas);
   assert.deepEqual(r.docs.map((d) => [d.tipo, d.numero, d.fecha, d.nit, d.total, d.iva]), [
-    ['factura', 'FE-76482', '2026-11-14', '890903858', 806148, 128715],
-    ['nota_credito', 'NC-15', '2026-11-20', '890903858', 50000, 0],
-    ['equivalente', 'POS-9981', '2026-12-02', '900480569', 45900, 0],
+    ['factura', 'FE76482', '2026-11-14', '890903858', 806148, 128715],
+    ['nota_credito', 'NC15', '2026-11-20', '890903858', 50000, 0],
+    ['equivalente', 'POS9981', '2026-12-02', '900480569', 45900, 0],
   ]);
   assert.deepEqual(r.omitidos, { emitidos: 1, otros_tipos: 1, rechazados: 1, repetidos: 1, sin_datos: 1 });
   assert.equal(r.columnas.cufe, 'CUFE/CUDE');
@@ -140,4 +143,103 @@ test('facturas de la DIAN: lo ya registrado (Siigo o a mano) no se guarda otra v
   ];
   assert.deepEqual((await rpc('bpos_dian_revisar', { p_docs: dobles })).docs.map((d) => d.estado), ['posible', 'nueva']);
   assert.deepEqual(paraServidor({ ...docs[0], tipo_texto: 'x', estado: 'Aprobado' }), docs[0]);
+});
+
+// Factura de ejemplo como la manda un proveedor: AttachedDocument con la factura en CDATA (datos inventados).
+const CUFE_X = 'c0ffee'.repeat(16);
+const factura = ({ raiz = 'Invoice', cufe = CUFE_X, nit = '900111222', receptor = '902005901', codigo = '01', numero = 'HL12345' } = {}) => `<${raiz} xmlns="urn:oasis:names:specification:ubl:schema:xsd:${raiz}-2" xmlns:cac="urn:cac" xmlns:cbc="urn:cbc" xmlns:ext="urn:ext" xmlns:sts="urn:sts">
+<ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent><sts:DianExtensions><sts:InvoiceControl><sts:AuthorizedInvoices><sts:Prefix>HL</sts:Prefix></sts:AuthorizedInvoices></sts:InvoiceControl></sts:DianExtensions></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>
+<cbc:UBLVersionID>UBL 2.1</cbc:UBLVersionID><cbc:ProfileExecutionID>1</cbc:ProfileExecutionID><cbc:ID>${numero}</cbc:ID>
+<cbc:UUID schemeID="1" schemeName="CUFE-SHA384">${cufe}</cbc:UUID><cbc:IssueDate>2026-12-05</cbc:IssueDate>
+${raiz === 'Invoice' ? `<cbc:InvoiceTypeCode>${codigo}</cbc:InvoiceTypeCode>` : '<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>HL1</cbc:ID><cbc:UUID>abc</cbc:UUID></cac:InvoiceDocumentReference></cac:BillingReference>'}
+<cac:AccountingSupplierParty><cac:Party><cac:PartyName><cbc:Name>HIELOS DEL CARIBE</cbc:Name></cac:PartyName>
+<cac:PartyTaxScheme><cbc:RegistrationName>Hielos &amp; Bebidas S.A.S.</cbc:RegistrationName><cbc:CompanyID schemeID="7">${nit}</cbc:CompanyID></cac:PartyTaxScheme></cac:Party></cac:AccountingSupplierParty>
+<cac:AccountingCustomerParty><cac:Party><cac:PartyTaxScheme><cbc:RegistrationName>SOCIAL PADEL CLUB SAS</cbc:RegistrationName><cbc:CompanyID>${receptor}</cbc:CompanyID></cac:PartyTaxScheme></cac:Party></cac:AccountingCustomerParty>
+<cac:TaxTotal><cbc:TaxAmount currencyID="COP">19000.00</cbc:TaxAmount><cac:TaxSubtotal><cbc:TaxAmount>19000.00</cbc:TaxAmount><cac:TaxCategory><cac:TaxScheme><cbc:ID>01</cbc:ID><cbc:Name>IVA</cbc:Name></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>
+<cac:WithholdingTaxTotal><cbc:TaxAmount>2500.00</cbc:TaxAmount><cac:TaxSubtotal><cac:TaxCategory><cac:TaxScheme><cbc:ID>06</cbc:ID></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal></cac:WithholdingTaxTotal>
+<cac:LegalMonetaryTotal><cbc:LineExtensionAmount>100000.00</cbc:LineExtensionAmount><cbc:PayableAmount currencyID="COP">119000.00</cbc:PayableAmount></cac:LegalMonetaryTotal>
+<cac:${raiz}Line><cbc:ID>1</cbc:ID><cbc:${raiz === 'Invoice' ? 'Invoiced' : 'Credited'}Quantity unitCode="94">4</cbc:${raiz === 'Invoice' ? 'Invoiced' : 'Credited'}Quantity><cbc:LineExtensionAmount>100000.00</cbc:LineExtensionAmount>
+<cac:TaxTotal><cbc:TaxAmount>19000.00</cbc:TaxAmount><cac:TaxSubtotal><cac:TaxCategory><cac:TaxScheme><cbc:ID>01</cbc:ID></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>
+<cac:Item><cbc:Description>BOLSA DE HIELO 12 KG</cbc:Description></cac:Item></cac:${raiz}Line></${raiz}>`;
+const adjunto = (interno, escapado = false) => `<?xml version="1.0" encoding="UTF-8"?><AttachedDocument xmlns="urn:attached" xmlns:cac="urn:cac" xmlns:cbc="urn:cbc">
+<cbc:ID>AD1</cbc:ID><cbc:UUID>otro-uuid</cbc:UUID><cac:Attachment><cac:ExternalReference><cbc:MimeCode>text/xml</cbc:MimeCode>
+<cbc:Description>${escapado ? interno.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : `<![CDATA[${interno}]]>`}</cbc:Description>
+</cac:ExternalReference></cac:Attachment></AttachedDocument>`;
+
+test('XML del correo: lee la factura que viene dentro del AttachedDocument (también un .zip)', () => {
+  const d = leerXmlDian(adjunto(factura()));
+  const { lineas, ...resto } = d;
+  assert.deepEqual(resto, {
+    cufe: CUFE_X, tipo: 'factura', tipo_texto: 'Factura electrónica', prefijo: 'HL', folio: '12345', numero: 'HL12345', fecha: '2026-12-05',
+    nit: '900111222', nombre: 'Hielos & Bebidas S.A.S.', comercial: 'HIELOS DEL CARIBE', nit_receptor: '902005901', iva: 19000, inc: 0, total: 119000,
+  });
+  assert.deepEqual(lineas, [{ descripcion: 'BOLSA DE HIELO 12 KG', cantidad: 4, valor: 100000 }]);
+  assert.equal(esRecibido(d), true);
+  const nota = leerXmlDian(adjunto(factura({ raiz: 'CreditNote', numero: 'NC77' }), true));
+  assert.deepEqual([nota.tipo, nota.numero, nota.cufe, nota.lineas[0].cantidad], ['nota_credito', 'NC77', CUFE_X, 4]);
+  assert.equal(leerXmlDian(factura({ codigo: '20' })).tipo, 'equivalente');
+  assert.equal(esRecibido(leerXmlDian(factura({ nit: '902005901', receptor: '1047' }))), false); // la emitió Bahía
+  assert.equal(esRecibido(leerXmlDian(factura({ codigo: '05' }))), false); // documento soporte
+  assert.equal(leerXmlDian('<ApplicationResponse><cbc:ID>1</cbc:ID></ApplicationResponse>'), null);
+  const zip = zipSync({ 'ad1.xml': strToU8(adjunto(factura())), 'ad1.pdf': new Uint8Array([1, 2, 3]) });
+  assert.deepEqual(xmlsDeZip(zip).map((x) => leerXmlDian(x).numero), ['HL12345']);
+});
+
+test('correo de facturas: la función recibe los XML con la clave y la app los ve por revisar', async () => {
+  const db = await PGlite.create();
+  await prepararEsquema(db, { shimSql, schemaSql });
+  const { rpc, comoUsuario } = crearRpc(db);
+  await comoUsuario(CAJERO.id);
+  await rechaza(rpc('bpos_dian_correo_conectar'), /administrador/);
+  await comoUsuario(ADMIN.id);
+  assert.deepEqual((await rpc('bpos_dian_pendientes', { p_contar: true })).correo.conectado, false);
+  const { clave } = await rpc('bpos_dian_correo_conectar');
+  assert.match(clave, /^[0-9a-f]{64}$/);
+
+  // La función de Netlify, con un cliente de Supabase de mentira que llama al PGlite sin sesión (como anon).
+  const llamadas = [];
+  const createClient = () => ({
+    rpc: async (nombre, args) => {
+      llamadas.push(nombre);
+      await comoUsuario('');
+      try { return { data: await rpc(nombre, args), error: null }; } catch (e) { return { data: null, error: e }; } finally { await comoUsuario(ADMIN.id); }
+    },
+  });
+  const handler = crearHandler({ env: { VITE_SUPABASE_URL: 'https://x.supabase.co', VITE_SUPABASE_PUBLISHABLE_KEY: 'pub' }, createClient });
+  const pedir = (cuerpo, k = clave) => handler(new Request('https://pos/.netlify/functions/facturas-correo', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-clave': k }, body: JSON.stringify(cuerpo) }));
+  const otra = factura({ cufe: 'ab'.repeat(48), numero: 'HL12346' });
+  const emitida = factura({ cufe: 'cd'.repeat(48), nit: '902005901', receptor: '1047', numero: 'FVSP9' });
+
+  assert.equal((await pedir({ xmls: [adjunto(factura())] }, 'f'.repeat(64))).status, 401);
+  assert.equal((await pedir({ xmls: [adjunto(factura())] }, '')).status, 401);
+  let r = await pedir({ mensaje: 'm1', asunto: '900111222;HIELOS;HL12345;01', xmls: [adjunto(factura()), adjunto(otra), adjunto(emitida), 'basura'] });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { recibidas: 2, repetidas: 0, omitidos: 2 });
+  r = await pedir({ xmls: [adjunto(factura())] });
+  assert.deepEqual(await r.json(), { recibidas: 0, repetidas: 1, omitidos: 0 });
+  assert.deepEqual(await (await pedir({ xmls: ['<x/>'] })).json(), { recibidas: 0, repetidas: 0, omitidos: 1 });
+
+  const p = await rpc('bpos_dian_pendientes');
+  assert.deepEqual([p.correo.conectado, p.correo.envios, p.correo.recibidas, p.docs.length], [true, 2, 2, 2]);
+  assert.deepEqual([p.docs[0].numero, p.docs[0].folio, p.docs[0].comercial, p.docs[0].total, p.docs[0].lineas[0].descripcion],
+    ['HL12345', '12345', 'HIELOS DEL CARIBE', 119000, 'BOLSA DE HIELO 12 KG']);
+  // La revisión y el registro son los mismos que con el Excel de la DIAN.
+  const rev = (await rpc('bpos_dian_revisar', { p_docs: p.docs.map(paraServidor) })).docs;
+  assert.deepEqual(rev.map((x) => x.estado), ['nueva', 'nueva']);
+  await rpc('bpos_dian_registrar', { p_docs: [{ ...paraServidor(p.docs[0]), accion: 'gasto', categoria: 'proveedores' }, { ...paraServidor(p.docs[1]), accion: 'ignorar' }] });
+  assert.equal((await rpc('bpos_dian_pendientes', { p_contar: true })).pendientes, 0);
+
+  // Generar el script otra vez deja sin servicio la clave vieja.
+  const nueva = await rpc('bpos_dian_correo_conectar');
+  assert.equal((await pedir({ xmls: [adjunto(factura())] })).status, 401);
+  assert.equal((await pedir({ xmls: [adjunto(factura())] }, nueva.clave)).status, 200);
+  await rpc('bpos_dian_correo_desconectar');
+  assert.equal((await pedir({ xmls: [adjunto(factura())] }, nueva.clave)).status, 401);
+  assert.ok(llamadas.every((n) => n === 'bpos_dian_correo_recibir'));
+
+  const codigo = scriptCorreo({ url: 'https://bahiapos.netlify.app/.netlify/functions/facturas-correo', clave: nueva.clave });
+  assert.match(codigo, /function instalar\(\)/);
+  assert.ok(codigo.includes(`const CLAVE = "${nueva.clave}"`));
+  new Function(codigo); // es JavaScript válido
 });

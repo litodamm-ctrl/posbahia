@@ -184,6 +184,24 @@ fecha del pago, inversión) ya no la cambia otra importación de Siigo, salvo pa
 Todo es repetible sin duplicar (`siigo_ref` en compras y gastos). Ojo: volver a subir productos pone otra vez los precios
 y existencias de Siigo.
 
+## Facturas recibidas (DIAN y correo)
+
+Administración → Gastos (o Compras) → **Facturas de la DIAN**. Las facturas que le emiten a Bahía llegan por dos caminos:
+
+- **Correo de facturas (automático).** «Conectar el correo» genera un script de Google con una clave propia. Se pega en
+  [script.google.com](https://script.google.com) con la cuenta `socialpadelclubsas@gmail.com` y se ejecuta `instalar` una vez.
+  Cada hora busca los correos con .zip o .xml, manda el XML a la función de Netlify `facturas-correo` (que lo lee con
+  `src/lib/dian.js`) y les pone la etiqueta «POS DIAN cargada». No usa la clave secreta de Supabase: la base exige la clave
+  del correo (`bpos_dian_correo_recibir`, la única función que se llama sin sesión). «Volver a generar el script» invalida
+  la clave anterior.
+- **Listado de la DIAN.** En el portal de facturación electrónica (catalogo-vpfe.dian.gov.co, como representante legal, con el
+  enlace que llega al correo del RUT), documentos recibidos → exportar a Excel, y se sube aquí. También sirven los .zip o .xml.
+
+Cada factura (CUFE) se revisa contra lo registrado: Siigo (agrupado por documento y proveedor), compras y gastos a mano.
+Mismo proveedor, número y valor = ya registrada (no se guarda y queda vinculada); mismo proveedor y valor en fecha cercana =
+por confirmar; lo demás es nueva y se registra como gasto (con categoría) o compra. Nada mueve la caja ni el inventario, y
+un CUFE nunca se guarda dos veces (`bpos_dian_documentos`). Las notas crédito no se registran solas.
+
 ## Lectura de facturas con foto
 
 La función de Netlify `leer-factura` lee la foto con IA; la llave nunca llega al navegador. Sirve cualquiera de las dos:

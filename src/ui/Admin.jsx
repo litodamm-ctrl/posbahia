@@ -6,7 +6,7 @@ import { TIPO_CANCEL } from './Caja.jsx';
 import Reportes from './Reportes.jsx';
 import HistoricoSiigo from './HistoricoSiigo.jsx';
 import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
-import FacturasDian from './FacturasDian.jsx';
+import FacturasDian, { BotonFacturasDian } from './FacturasDian.jsx';
 
 /* ------------------------------------------------------------------ */
 /* Administración: resumen del periodo, compras, gastos, nómina e      */
@@ -183,7 +183,7 @@ function Compras({ desde, hasta }) {
       </div>
       <div className="fila">
         <button className="btn primario" onClick={() => setModal({ tipo: 'nueva' })}>+ Registrar factura de compra</button>
-        <button className="btn" onClick={() => setModal({ tipo: 'dian' })} title="Sube el listado de facturas recibidas de la DIAN: solo se guardan las que no estén registradas">Facturas de la DIAN</button>
+        <BotonFacturasDian onClick={() => setModal({ tipo: 'dian' })} recargar={modal} />
       </div>
 
       {d.por_pagar.length > 0 && (
@@ -505,7 +505,7 @@ function Gastos({ desde, hasta }) {
       </div>
       <div className="fila">
         <button className="btn primario" onClick={() => setModal({ tipo: 'nuevo' })}>+ Registrar gasto</button>
-        <button className="btn" onClick={() => setModal({ tipo: 'dian' })} title="Sube el listado de facturas recibidas de la DIAN: solo se guardan las que no estén registradas">Facturas de la DIAN</button>
+        <BotonFacturasDian onClick={() => setModal({ tipo: 'dian' })} recargar={modal} />
       </div>
       {cats.length > 0 && (
         <section className="tarjeta">

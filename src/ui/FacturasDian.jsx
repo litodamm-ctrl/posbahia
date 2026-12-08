@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { usePos, Modal, Campo } from './comun.jsx';
 import { pesos, num, CATEGORIAS_GASTO } from '../lib/format.js';
 
@@ -27,6 +27,8 @@ const ACCIONES = {
   '': 'Dejar para después',
 };
 const MAX_FILAS = 300;
+const TIPO_TEXTO = { factura: 'Factura electrónica', equivalente: 'Documento equivalente POS', nota_credito: 'Nota crédito', nota_debito: 'Nota débito' };
+const cuando = (t) => (t ? new Date(t).toLocaleString('es-CO', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'todavía no');
 const fecha = (d) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(2, 4)}` : '');
 
 export default function FacturasDian({ onCerrar, onListo }) {
@@ -40,16 +42,62 @@ export default function FacturasDian({ onCerrar, onListo }) {
   const [ocupado, setOcupado] = useState(false);
   const [mods, setMods] = useState(null);
 
-  const leer = async (file) => {
-    setError(''); setLectura(null); setRev(null); setEleccion({});
-    if (!file) return;
+  const [correo, setCorreo] = useState(null);
+  const [script, setScript] = useState('');
+
+  // Al abrir: las facturas que llegaron al correo y no se han revisado.
+  useEffect(() => {
+    let vivo = true;
+    (async () => {
+      try {
+        const p = await llamar('bpos_dian_pendientes', {}, { silencioso: true });
+        if (!vivo) return;
+        setCorreo(p.correo);
+        if (p.docs?.length) await revisar({ nombre: 'Correo de facturas', docs: p.docs, omitidos: {}, correo: true });
+      } catch { if (vivo) setCorreo({ conectado: false, error: true }); }
+    })();
+    return () => { vivo = false; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const leer = async (files) => {
+    setError('');
+    if (!files?.length) return;
     setOcupado(true);
     try {
       const [h, d] = await Promise.all([import('../lib/hoja.js'), import('../lib/dian.js')]);
+      const docs = [];
+      const omitidos = { emitidos: 0, otros_tipos: 0, rechazados: 0, repetidos: 0, sin_datos: 0 };
+      for (const file of files) {
+        const nombre = file.name.toLowerCase();
+        if (nombre.endsWith('.zip') || nombre.endsWith('.xml')) {
+          const xmls = nombre.endsWith('.zip') ? d.xmlsDeZip(new Uint8Array(await file.arrayBuffer())) : [await file.text()];
+          for (const x of xmls) {
+            const doc = d.leerXmlDian(x);
+            if (d.esRecibido(doc)) docs.push(doc);
+            else if (doc && doc.nit === d.NIT_BAHIA) omitidos.emitidos += 1;
+            else omitidos.otros_tipos += 1;
+          }
+        } else {
+          const l = d.leerListadoDian(await h.leerHoja(file));
+          docs.push(...l.docs);
+          for (const k of Object.keys(omitidos)) omitidos[k] += l.omitidos[k] || 0;
+        }
+      }
+      const unicos = docs.filter((x, i) => docs.findIndex((y) => y.cufe === x.cufe) === i);
+      omitidos.repetidos += docs.length - unicos.length;
+      if (!unicos.length) throw new Error('Esos archivos no traen facturas emitidas a Bahía. Sube el Excel de «Recibidos» de la DIAN, o los XML o ZIP de las facturas.');
+      await revisar({ nombre: files.length === 1 ? files[0].name : `${files.length} archivos`, docs: unicos, omitidos });
+    } catch (e) { setError(e.message); } finally { setOcupado(false); }
+  };
+
+  const revisar = async (l) => {
+    setLectura(null); setRev(null); setEleccion({});
+    setOcupado(true);
+    try {
+      const d = mods || await import('../lib/dian.js');
       setMods(d);
-      const l = d.leerListadoDian(await h.leerHoja(file));
-      if (!l.docs.length) throw new Error('Ese archivo no trae facturas recibidas por Bahía. ¿Lo descargaste de «Recibidos»?');
-      if (l.docs.length > 3000) throw new Error(`Son ${num(l.docs.length)} documentos: descarga el listado de la DIAN por meses (máximo 3.000).`);
+      l.docs = l.docs.map((doc) => ({ ...doc, tipo_texto: doc.tipo_texto || TIPO_TEXTO[doc.tipo] || doc.tipo, numero: doc.numero || '' }));
+      if (l.docs.length > 3000) throw new Error(`Son ${num(l.docs.length)} documentos: hazlo por meses (máximo 3.000).`);
       const r = await llamar('bpos_dian_revisar', { p_docs: l.docs.map(d.paraServidor) }, { silencioso: true });
       const el = {};
       l.docs.forEach((doc, i) => {
@@ -60,10 +108,26 @@ export default function FacturasDian({ onCerrar, onListo }) {
         // Ya estaba con el mismo número: se deja vinculada para reconocerla al instante la próxima vez.
         else if (x.estado === 'registrada' && x.coincide) el[doc.cufe] = { accion: 'vincular', auto: true };
       });
-      setLectura({ nombre: file.name, ...l });
+      setLectura(l);
       setRev(r.docs);
       setEleccion(el);
     } catch (e) { setError(e.message); } finally { setOcupado(false); }
+  };
+
+  const conectar = async () => {
+    if (correo?.conectado && !window.confirm('El script que ya instalaste dejará de funcionar y tendrás que pegar el nuevo. ¿Seguir?')) return;
+    try {
+      const [{ clave }, { scriptCorreo }] = await Promise.all([llamar('bpos_dian_correo_conectar', {}), import('../lib/scriptCorreo.js')]);
+      setScript(scriptCorreo({ url: `${window.location.origin}/.netlify/functions/facturas-correo`, clave }));
+      setCorreo((c) => ({ ...c, conectado: true, desde: new Date().toISOString(), ultimo_envio: null, envios: 0 }));
+    } catch { /* el aviso ya salió */ }
+  };
+  const desconectar = async () => {
+    if (!window.confirm('El script del correo dejará de mandar facturas. Las que ya llegaron se quedan. ¿Desconectar?')) return;
+    try { await llamar('bpos_dian_correo_desconectar', {}); setCorreo((c) => ({ ...c, conectado: false })); setScript(''); } catch { /* aviso */ }
+  };
+  const copiar = async () => {
+    try { await navigator.clipboard.writeText(script); avisar('Script copiado.'); } catch { avisar('Selecciona el texto y cópialo.', 'error'); }
   };
 
   const filas = useMemo(() => (lectura && rev ? lectura.docs.map((doc, i) => ({ doc, r: rev[i] })) : []), [lectura, rev]);
@@ -116,27 +180,65 @@ export default function FacturasDian({ onCerrar, onListo }) {
       <button className="btn" onClick={onCerrar}>Cancelar</button>
       {boton && <button className="btn primario" disabled={ocupado} onClick={registrar}>{boton}</button>}
     </>}>
-      <details open={!lectura}>
-        <summary className="peq"><b>Cómo bajar el listado de la DIAN</b></summary>
+      <div className="aviso-leida" role="status" style={{ display: 'grid', gap: 6 }}>
+        {correo == null ? <span className="peq">Revisando el correo de facturas…</span> : correo.conectado ? (
+          <span className="peq">
+            <b>Correo de facturas conectado</b> · último envío {cuando(correo.ultimo_envio)} · {num(correo.recibidas || 0)} factura{correo.recibidas === 1 ? '' : 's'} recibida{correo.recibidas === 1 ? '' : 's'} en total.
+            {!correo.ultimo_envio && ' Si ya instalaste el script, la primera carga llega en menos de una hora.'}
+          </span>
+        ) : (
+          <span className="peq">
+            <b>Conecta el correo de facturas</b> (socialpadelclubsas@gmail.com) y las facturas que te mandan los proveedores llegan
+            aquí solas, cada hora. Es un script de Google que pegas una sola vez.
+          </span>
+        )}
+        {correo && !correo.error && (
+          <div className="fila">
+            <button type="button" className="btn" onClick={conectar}>{correo.conectado ? 'Volver a generar el script' : 'Conectar el correo'}</button>
+            {correo.conectado && <button type="button" className="btn" onClick={desconectar}>Desconectar</button>}
+          </div>
+        )}
+        {script && (
+          <div style={{ display: 'grid', gap: 6 }}>
+            <ol className="peq" style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 3 }}>
+              <li>Copia el script. Contiene la clave del correo: no lo compartas.</li>
+              <li>Abre <a href="https://script.google.com/home/projects/create" target="_blank" rel="noreferrer">script.google.com</a> con
+                la cuenta socialpadelclubsas@gmail.com, borra lo que trae, pega el script y guarda.</li>
+              <li>Arriba elige la función <b>instalar</b> y pulsa <b>Ejecutar</b>. Google pide permiso: «Revisar permisos» → la cuenta →
+                «Configuración avanzada» → «Ir a… (no seguro)» → «Permitir». Es tu propio script.</li>
+              <li>Listo: cada hora manda las facturas nuevas. La primera vez carga el historial, hasta 100 correos por hora.</li>
+            </ol>
+            <textarea readOnly value={script} rows={6} style={{ fontFamily: 'monospace', fontSize: 12 }} onFocus={(e) => e.target.select()} />
+            <button type="button" className="btn primario" style={{ justifySelf: 'start' }} onClick={copiar}>Copiar el script</button>
+          </div>
+        )}
+      </div>
+      <details open={!lectura && !correo?.conectado}>
+        <summary className="peq"><b>O sube el Excel de la DIAN (o los XML / ZIP de las facturas)</b></summary>
         <ol className="peq" style={{ margin: '6px 0 0', paddingLeft: 20, display: 'grid', gap: 4 }}>
           <li>Entra a <a href="https://catalogo-vpfe.dian.gov.co/User/Login" target="_blank" rel="noreferrer">catalogo-vpfe.dian.gov.co</a>,
             pestaña «Empresa», como representante legal (documento del representante y NIT 902005901).</li>
           <li>La DIAN manda un enlace al correo del RUT. Ábrelo: dura 60 minutos y sirve una sola vez.</li>
           <li>En los documentos <b>recibidos</b> (o «Descarga de listados»), elige las fechas y exporta a Excel.</li>
-          <li>Sube ese Excel aquí. Nada se guarda hasta que pulses «Registrar».</li>
+          <li>Sube ese Excel aquí. También sirven los .zip o .xml que llegan con cada factura. Nada se guarda hasta que pulses «Registrar».</li>
         </ol>
+        <label className="btn" style={{ marginTop: 8 }}>
+          {ocupado && !lectura ? 'Revisando…' : 'Elegir archivos'}
+          <input type="file" hidden multiple disabled={ocupado}
+            accept=".xlsx,.csv,.txt,.xml,.zip,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv,application/zip,text/xml,application/xml"
+            onChange={(e) => { leer([...(e.target.files || [])]); e.target.value = ''; }} />
+        </label>
       </details>
-      <label className="btn" style={{ alignSelf: 'flex-start' }}>
-        {ocupado && !lectura ? 'Revisando…' : lectura ? 'Cambiar archivo' : 'Elegir el Excel de la DIAN'}
-        <input type="file" hidden disabled={ocupado} accept=".xlsx,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
-          onChange={(e) => { leer(e.target.files?.[0]); e.target.value = ''; }} />
-      </label>
+      {ocupado && !lectura && <p className="peq suave" style={{ margin: 0 }}>Revisando contra lo registrado…</p>}
+      {!ocupado && !lectura && correo?.conectado && !error && (
+        <div className="vacio">No hay facturas del correo por revisar.</div>
+      )}
       {error && <div className="aviso-leida" role="alert"><b>{error}</b></div>}
 
       {lectura && rev && (
         <>
           <p className="peq" style={{ margin: 0 }}>
-            <b>{lectura.nombre}</b>: {num(lectura.docs.length)} documento{lectura.docs.length === 1 ? '' : 's'} recibido{lectura.docs.length === 1 ? '' : 's'}
+            <b>{lectura.nombre}</b>{lectura.correo ? ' (por revisar)' : ''}: {num(lectura.docs.length)} documento{lectura.docs.length === 1 ? '' : 's'} recibido{lectura.docs.length === 1 ? '' : 's'}
             {lectura.omitidos.emitidos ? ` · ${num(lectura.omitidos.emitidos)} emitidos por Bahía (no van)` : ''}
             {lectura.omitidos.otros_tipos ? ` · ${num(lectura.omitidos.otros_tipos)} de nómina, soporte o eventos (no van)` : ''}
             {lectura.omitidos.rechazados ? ` · ${num(lectura.omitidos.rechazados)} rechazados` : ''}
@@ -190,7 +292,14 @@ export default function FacturasDian({ onCerrar, onListo }) {
                 return (
                   <tr key={doc.cufe}>
                     <td data-l="Fecha">{fecha(doc.fecha)}</td>
-                    <td data-l="Proveedor">{doc.nombre || '—'}<div className="peq suave">NIT {doc.nit || '—'}</div></td>
+                    <td data-l="Proveedor">{doc.comercial || doc.nombre || '—'}
+                      <div className="peq suave">{doc.comercial ? `${doc.nombre} · ` : ''}NIT {doc.nit || '—'}</div>
+                      {doc.lineas?.length ? (
+                        <div className="peq suave" title={doc.lineas.map((l) => `${l.cantidad} × ${l.descripcion}`).join('\n')}>
+                          {doc.lineas.slice(0, 2).map((l) => l.descripcion).join(', ')}{doc.lineas.length > 2 ? ` y ${doc.lineas.length - 2} más` : ''}
+                        </div>
+                      ) : null}
+                    </td>
                     <td data-l="Factura">{doc.numero || '—'}<div className="peq suave">{doc.tipo_texto}</div></td>
                     <td className="n" data-l="Valor"><b>{pesos(doc.total)}</b>{doc.iva ? <div className="peq suave">IVA {pesos(doc.iva)}</div> : null}</td>
                     <td data-l="Estado">
@@ -235,5 +344,22 @@ export default function FacturasDian({ onCerrar, onListo }) {
         </>
       )}
     </Modal>
+  );
+}
+
+/** Botón «Facturas de la DIAN» con cuántas facturas del correo faltan por revisar. */
+export function BotonFacturasDian({ onClick, recargar }) {
+  const { llamar } = usePos();
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let vivo = true;
+    llamar('bpos_dian_pendientes', { p_contar: true }, { silencioso: true })
+      .then((r) => { if (vivo) setN(r?.pendientes || 0); }).catch(() => {});
+    return () => { vivo = false; };
+  }, [llamar, recargar]);
+  return (
+    <button className="btn" onClick={onClick} title="Facturas que le emitieron a Bahía (del correo o del listado de la DIAN): solo se guardan las que no estén registradas">
+      Facturas de la DIAN{n ? <span className="etiqueta verde" style={{ marginLeft: 6 }}>{num(n)} por revisar</span> : null}
+    </button>
   );
 }

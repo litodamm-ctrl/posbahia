@@ -188,12 +188,13 @@ y existencias de Siigo.
 
 Administración → Gastos (o Compras) → **Facturas de la DIAN**. Las facturas que le emiten a Bahía llegan por dos caminos:
 
-- **Correo de facturas (automático).** «Conectar el correo» genera un script de Google con una clave propia. Se pega en
+- **Correo de facturas (automático).** «Conectar el correo» muestra un script de Google (no lleva claves). Se pega en
   [script.google.com](https://script.google.com) con la cuenta `socialpadelclubsas@gmail.com` y se ejecuta `instalar` una vez.
   Cada hora busca los correos con .zip o .xml, manda el XML a la función de Netlify `facturas-correo` (que lo lee con
-  `src/lib/dian.js`) y les pone la etiqueta «POS DIAN cargada». No usa la clave secreta de Supabase: la base exige la clave
-  del correo (`bpos_dian_correo_recibir`, la única función que se llama sin sesión). «Volver a generar el script» invalida
-  la clave anterior.
+  `src/lib/dian.js`) y les pone la etiqueta «POS DIAN cargada». El script crea su propia clave dentro de la cuenta de Google
+  y pide la conexión (`bpos_dian_correo_solicitar`) con un código de 6 letras que el administrador aprueba en la app; sin
+  aprobar, `bpos_dian_correo_recibir` no deja entrar nada. Son las únicas funciones que se llaman sin sesión, y no usan la
+  clave secreta de Supabase. Aprobar otro script o «Desconectar» deja sin servicio la clave anterior.
 - **Listado de la DIAN.** En el portal de facturación electrónica (catalogo-vpfe.dian.gov.co, como representante legal, con el
   enlace que llega al correo del RUT), documentos recibidos → exportar a Excel, y se sube aquí. También sirven los .zip o .xml.
 

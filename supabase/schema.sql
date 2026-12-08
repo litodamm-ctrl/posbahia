@@ -470,7 +470,8 @@ create table if not exists public.bpos_dian_recibidos (
   asunto text,
   recibido_en timestamptz not null default now()
 );
--- La clave del script del correo (solo su huella SHA-256; la clave se ve una sola vez al generarla).
+-- La clave del script del correo (solo su huella SHA-256). La genera el propio script dentro de la cuenta de Google
+-- y nadie la ve: el script pide la conexión con un código de 6 letras y el administrador la aprueba en la app.
 create table if not exists public.bpos_dian_correo (
   id int primary key default 1 check (id = 1),
   clave_hash bytea not null,
@@ -478,6 +479,14 @@ create table if not exists public.bpos_dian_correo (
   creado_en timestamptz not null default now(),
   ultimo_envio timestamptz,
   envios int not null default 0
+);
+alter table public.bpos_dian_correo add column if not exists cuenta text;
+-- Solicitudes de conexión del script (duran 30 minutos).
+create table if not exists public.bpos_dian_correo_solicitudes (
+  codigo text primary key,
+  clave_hash bytea not null unique,
+  cuenta text,
+  creado_en timestamptz not null default now()
 );
 
 -- ---------------------------------------------------------------------
@@ -492,7 +501,7 @@ begin
                            'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
                            'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion',
                            'bpos_siigo_ventas','bpos_siigo_contable','bpos_dian_documentos',
-                           'bpos_dian_recibidos','bpos_dian_correo'] loop
+                           'bpos_dian_recibidos','bpos_dian_correo','bpos_dian_correo_solicitudes'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -3950,19 +3959,52 @@ begin
   return v_res;
 end $$;
 
--- Conecta el correo de facturas: genera la clave del script de Google (la anterior deja de servir). Administrador.
-create or replace function public.bpos_dian_correo_conectar()
+-- Conexión del correo de facturas. El script de Google genera su propia clave y la manda una vez con
+-- bpos_dian_correo_solicitar (sin sesión); queda pendiente 30 minutos con un código de 6 letras que el script
+-- muestra. El administrador compara el código y lo aprueba con bpos_dian_correo_aprobar.
+drop function if exists public.bpos_dian_correo_conectar();
+
+create or replace function public.bpos_dian_correo_solicitar(p_clave text, p_cuenta text default null)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_hash bytea;
+  v_codigo text;
+begin
+  if coalesce(p_clave, '') !~ '^[0-9a-f]{64,200}$' then raise exception 'Clave del script no válida.'; end if;
+  v_hash := sha256(convert_to(p_clave, 'UTF8'));
+  if exists (select 1 from public.bpos_dian_correo where clave_hash = v_hash) then
+    return jsonb_build_object('conectado', true);
+  end if;
+  delete from public.bpos_dian_correo_solicitudes where creado_en < now() - interval '30 minutes';
+  v_codigo := upper(left(encode(v_hash, 'hex'), 6));
+  if not exists (select 1 from public.bpos_dian_correo_solicitudes where clave_hash = v_hash)
+     and (select count(*) from public.bpos_dian_correo_solicitudes) >= 10 then
+    raise exception 'Hay demasiadas solicitudes de conexión: espera media hora.';
+  end if;
+  insert into public.bpos_dian_correo_solicitudes (codigo, clave_hash, cuenta)
+  values (v_codigo, v_hash, left(nullif(btrim(coalesce(p_cuenta, '')), ''), 120))
+  on conflict (clave_hash) do update set creado_en = now(), cuenta = excluded.cuenta;
+  return jsonb_build_object('conectado', false, 'codigo', v_codigo);
+end $$;
+
+create or replace function public.bpos_dian_correo_aprobar(p_codigo text)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_uid uuid := public.bpos__exigir(true);
-  v_clave text := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+  v_sol record;
 begin
-  insert into public.bpos_dian_correo (id, clave_hash, creado_por, creado_en, ultimo_envio, envios)
-  values (1, sha256(convert_to(v_clave, 'UTF8')), v_uid, now(), null, 0)
-  on conflict (id) do update set clave_hash = excluded.clave_hash, creado_por = excluded.creado_por,
+  select * into v_sol from public.bpos_dian_correo_solicitudes
+   where codigo = upper(btrim(coalesce(p_codigo, ''))) and creado_en >= now() - interval '30 minutes';
+  if not found then
+    raise exception 'Ese código no existe o ya venció: ejecuta otra vez «instalar» en el script.';
+  end if;
+  insert into public.bpos_dian_correo (id, clave_hash, cuenta, creado_por, creado_en, ultimo_envio, envios)
+  values (1, v_sol.clave_hash, v_sol.cuenta, v_uid, now(), null, 0)
+  on conflict (id) do update set clave_hash = excluded.clave_hash, cuenta = excluded.cuenta, creado_por = excluded.creado_por,
                                  creado_en = excluded.creado_en, ultimo_envio = null, envios = 0;
-  perform public.bpos__aud(v_uid, 'dian_correo_conectar', null, '{}'::jsonb);
-  return jsonb_build_object('clave', v_clave);
+  delete from public.bpos_dian_correo_solicitudes;
+  perform public.bpos__aud(v_uid, 'dian_correo_aprobar', null, jsonb_build_object('codigo', v_sol.codigo, 'cuenta', v_sol.cuenta));
+  return jsonb_build_object('conectado', true, 'cuenta', v_sol.cuenta);
 end $$;
 
 create or replace function public.bpos_dian_correo_desconectar()
@@ -3986,7 +4028,7 @@ declare
 begin
   if coalesce(length(p_clave), 0) not between 32 and 200
      or not exists (select 1 from public.bpos_dian_correo where clave_hash = sha256(convert_to(p_clave, 'UTF8'))) then
-    raise exception 'Clave del correo no válida: vuelve a generar el script en la app.';
+    raise exception 'Clave del correo no aprobada: aprueba el código del script en la app (Gastos → Facturas de la DIAN).';
   end if;
   if p_docs is null or jsonb_typeof(p_docs) <> 'array' or jsonb_array_length(p_docs) > 50 then
     raise exception 'Máximo 50 documentos por correo.';
@@ -4025,11 +4067,14 @@ declare
   v_uid uuid := public.bpos__exigir(true);
   v_correo jsonb;
 begin
-  select jsonb_build_object('conectado', true, 'desde', c.creado_en, 'ultimo_envio', c.ultimo_envio, 'envios', c.envios,
-                            'recibidas', (select count(*) from public.bpos_dian_recibidos))
+  select jsonb_build_object('conectado', true, 'cuenta', c.cuenta, 'desde', c.creado_en, 'ultimo_envio', c.ultimo_envio,
+                            'envios', c.envios, 'recibidas', (select count(*) from public.bpos_dian_recibidos))
     into v_correo from public.bpos_dian_correo c;
   v_correo := coalesce(v_correo, jsonb_build_object('conectado', false,
-                                                    'recibidas', (select count(*) from public.bpos_dian_recibidos)));
+                                                    'recibidas', (select count(*) from public.bpos_dian_recibidos)))
+    || jsonb_build_object('solicitudes', coalesce((
+         select jsonb_agg(jsonb_build_object('codigo', q.codigo, 'cuenta', q.cuenta, 'creado_en', q.creado_en) order by q.creado_en desc)
+           from public.bpos_dian_correo_solicitudes q where q.creado_en >= now() - interval '30 minutes'), '[]'::jsonb));
   if p_contar then
     return jsonb_build_object('correo', v_correo, 'pendientes', (
       select count(*) from public.bpos_dian_recibidos r
@@ -4062,8 +4107,9 @@ begin
     else
       execute format('grant execute on function %s to authenticated', f.sig);
     end if;
-    -- La única que se llama sin sesión: la función de Netlify del correo de facturas (exige la clave del correo).
-    if f.proname = 'bpos_dian_correo_recibir' then
+    -- Las únicas que se llaman sin sesión: la función de Netlify del correo de facturas (la clave del script la
+    -- aprueba un administrador; sin aprobar no entra nada).
+    if f.proname in ('bpos_dian_correo_recibir', 'bpos_dian_correo_solicitar') then
       execute format('grant execute on function %s to anon', f.sig);
     end if;
   end loop;

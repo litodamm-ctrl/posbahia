@@ -114,13 +114,22 @@ export default function FacturasDian({ onCerrar, onListo }) {
     } catch (e) { setError(e.message); } finally { setOcupado(false); }
   };
 
-  const conectar = async () => {
-    if (correo?.conectado && !window.confirm('El script que ya instalaste dejará de funcionar y tendrás que pegar el nuevo. ¿Seguir?')) return;
+  const verScript = async () => {
+    if (script) { setScript(''); return; }
+    const { scriptCorreo } = await import('../lib/scriptCorreo.js');
+    setScript(scriptCorreo({ url: `${window.location.origin}/.netlify/functions/facturas-correo` }));
+  };
+  const buscarSolicitudes = async () => {
+    try { setCorreo((await llamar('bpos_dian_pendientes', { p_contar: true })).correo); } catch { /* aviso */ }
+  };
+  const aprobar = async (sol) => {
+    if (!window.confirm(`¿El script muestra el código ${sol.codigo}?${correo?.conectado ? ' El script que estaba conectado deja de funcionar.' : ''}`)) return;
     try {
-      const [{ clave }, { scriptCorreo }] = await Promise.all([llamar('bpos_dian_correo_conectar', {}), import('../lib/scriptCorreo.js')]);
-      setScript(scriptCorreo({ url: `${window.location.origin}/.netlify/functions/facturas-correo`, clave }));
-      setCorreo((c) => ({ ...c, conectado: true, desde: new Date().toISOString(), ultimo_envio: null, envios: 0 }));
-    } catch { /* el aviso ya salió */ }
+      const r = await llamar('bpos_dian_correo_aprobar', { p_codigo: sol.codigo });
+      setCorreo((c) => ({ ...c, conectado: true, cuenta: r.cuenta, desde: new Date().toISOString(), ultimo_envio: null, envios: 0, solicitudes: [] }));
+      setScript('');
+      avisar('Correo conectado. Las facturas llegan cada hora.');
+    } catch { /* aviso */ }
   };
   const desconectar = async () => {
     if (!window.confirm('El script del correo dejará de mandar facturas. Las que ya llegaron se quedan. ¿Desconectar?')) return;
@@ -183,29 +192,37 @@ export default function FacturasDian({ onCerrar, onListo }) {
       <div className="aviso-leida" role="status" style={{ display: 'grid', gap: 6 }}>
         {correo == null ? <span className="peq">Revisando el correo de facturas…</span> : correo.conectado ? (
           <span className="peq">
-            <b>Correo de facturas conectado</b> · último envío {cuando(correo.ultimo_envio)} · {num(correo.recibidas || 0)} factura{correo.recibidas === 1 ? '' : 's'} recibida{correo.recibidas === 1 ? '' : 's'} en total.
-            {!correo.ultimo_envio && ' Si ya instalaste el script, la primera carga llega en menos de una hora.'}
+            <b>Correo de facturas conectado</b>{correo.cuenta ? ` (${correo.cuenta})` : ''} · último envío {cuando(correo.ultimo_envio)} · {num(correo.recibidas || 0)} factura{correo.recibidas === 1 ? '' : 's'} recibida{correo.recibidas === 1 ? '' : 's'} en total.
+            {!correo.ultimo_envio && ' La primera carga llega en menos de una hora (o ejecuta «revisarFacturas» en el script).'}
           </span>
         ) : (
           <span className="peq">
             <b>Conecta el correo de facturas</b> (socialpadelclubsas@gmail.com) y las facturas que te mandan los proveedores llegan
-            aquí solas, cada hora. Es un script de Google que pegas una sola vez.
+            aquí solas, cada hora. Es un script de Google que se pega una sola vez y no lleva claves.
           </span>
         )}
+        {correo?.solicitudes?.map((sol) => (
+          <div key={sol.codigo} className="fila" style={{ alignItems: 'center' }}>
+            <span className="peq">Solicitud de conexión{sol.cuenta ? ` de ${sol.cuenta}` : ''} · código <b style={{ fontFamily: 'monospace', fontSize: 15 }}>{sol.codigo}</b> · {cuando(sol.creado_en)}</span>
+            <button type="button" className="btn primario" onClick={() => aprobar(sol)}>Aprobar</button>
+          </div>
+        ))}
         {correo && !correo.error && (
           <div className="fila">
-            <button type="button" className="btn" onClick={conectar}>{correo.conectado ? 'Volver a generar el script' : 'Conectar el correo'}</button>
+            <button type="button" className="btn" onClick={verScript}>{script ? 'Ocultar el script' : correo.conectado ? 'Ver el script' : 'Conectar el correo'}</button>
+            {(script || correo.solicitudes?.length > 0) && <button type="button" className="btn" onClick={buscarSolicitudes}>Buscar la solicitud</button>}
             {correo.conectado && <button type="button" className="btn" onClick={desconectar}>Desconectar</button>}
           </div>
         )}
         {script && (
           <div style={{ display: 'grid', gap: 6 }}>
             <ol className="peq" style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 3 }}>
-              <li>Copia el script. Contiene la clave del correo: no lo compartas.</li>
+              <li>Copia el script (no lleva claves).</li>
               <li>Abre <a href="https://script.google.com/home/projects/create" target="_blank" rel="noreferrer">script.google.com</a> con
                 la cuenta socialpadelclubsas@gmail.com, borra lo que trae, pega el script y guarda.</li>
               <li>Arriba elige la función <b>instalar</b> y pulsa <b>Ejecutar</b>. Google pide permiso: «Revisar permisos» → la cuenta →
                 «Configuración avanzada» → «Ir a… (no seguro)» → «Permitir». Es tu propio script.</li>
+              <li>El registro de ejecución muestra un código de 6 letras. Pulsa «Buscar la solicitud» y apruébalo aquí si es el mismo.</li>
               <li>Listo: cada hora manda las facturas nuevas. La primera vez carga el historial, hasta 100 correos por hora.</li>
             </ol>
             <textarea readOnly value={script} rows={6} style={{ fontFamily: 'monospace', fontSize: 12 }} onFocus={(e) => e.target.select()} />

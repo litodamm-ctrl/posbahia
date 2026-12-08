@@ -433,6 +433,23 @@ create unique index if not exists bpos_compras_siigo_ref on public.bpos_compras 
 alter table public.bpos_compras add column if not exists inversion boolean not null default false;
 alter table public.bpos_compras add column if not exists editada_en timestamptz;
 update public.bpos_compras set pagada_en = fecha where siigo_ref is not null and pagada and pagada_en is null;
+-- v10: facturas recibidas en la DIAN (listado de «Documentos recibidos»). Cada documento (CUFE) se guarda una sola vez:
+-- registrado como gasto o compra nueva, vinculado a lo que ya estaba (de Siigo o hecho a mano) o marcado para no registrar.
+alter table public.bpos_gastos add column if not exists nit text;
+create table if not exists public.bpos_dian_documentos (
+  cufe text primary key,
+  tipo text not null,
+  numero text,
+  fecha date not null,
+  nit text,
+  nombre text,
+  iva bigint not null default 0,
+  total bigint not null default 0,
+  estado text not null check (estado in ('registrada', 'vinculada', 'ignorada')),
+  vinculos uuid[] not null default '{}',
+  creado_por uuid references public.bpos_usuarios(user_id),
+  creado_en timestamptz not null default now()
+);
 
 -- ---------------------------------------------------------------------
 -- Seguridad: RLS activo y sin políticas. Nadie lee ni escribe las tablas
@@ -445,7 +462,7 @@ begin
                            'bpos_turnos','bpos_cuentas','bpos_items','bpos_pagos','bpos_mov_caja',
                            'bpos_mov_stock','bpos_auditoria','bpos_cancelaciones','bpos_clientes',
                            'bpos_turnos_cajero','bpos_gastos','bpos_compras','bpos_compras_items','bpos_sin_conexion',
-                           'bpos_siigo_ventas','bpos_siigo_contable'] loop
+                           'bpos_siigo_ventas','bpos_siigo_contable','bpos_dian_documentos'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -3590,6 +3607,288 @@ begin
                                 from (select * from v order by fecha desc, numero desc limit v_lim) f), '[]'::jsonb))
     into v_res
     from v;
+  return v_res;
+end $$;
+
+-- ---------------------------------------------------------------------
+-- Facturas recibidas en la DIAN (v10): el administrador sube el listado de «Documentos recibidos»; se revisa contra
+-- lo ya registrado y solo se guarda lo nuevo. Nunca mueve la caja ni el inventario.
+-- ---------------------------------------------------------------------
+-- NIT solo con dígitos. «890903858» y «8909038581» (con el dígito de verificación) son el mismo.
+create or replace function public.bpos__nit(p text)
+returns text language sql immutable set search_path = public, pg_temp as $$
+  select regexp_replace(coalesce(p, ''), '\D', '', 'g')
+$$;
+create or replace function public.bpos__mismo_nit(a text, b text)
+returns boolean language sql immutable set search_path = public, pg_temp as $$
+  select coalesce(a, '') <> '' and coalesce(b, '') <> ''
+     and (a = b or (length(a) = length(b) + 1 and left(a, length(b)) = b) or (length(b) = length(a) + 1 and left(b, length(a)) = a))
+$$;
+
+-- Documentos de la DIAN tal como llegan del navegador, limpios.
+create or replace function public.bpos__dian_entrada(p_docs jsonb)
+returns table (ord bigint, cufe text, tipo text, numero text, folio text, fecha date, nit text, nombre text, iva bigint, total bigint)
+language sql stable set search_path = public, pg_temp as $$
+  select x.ord, lower(btrim(coalesce(x.e->>'cufe', ''))),
+         case when x.e->>'tipo' in ('factura', 'equivalente', 'nota_credito', 'nota_debito') then x.e->>'tipo' else 'factura' end,
+         left(nullif(btrim(x.e->>'numero'), ''), 60),
+         ltrim(regexp_replace(coalesce(x.e->>'folio', ''), '\D', '', 'g'), '0'),
+         case when x.e->>'fecha' ~ '^\d{4}-\d{2}-\d{2}$' then (x.e->>'fecha')::date end,
+         public.bpos__nit(x.e->>'nit'),
+         left(regexp_replace(btrim(coalesce(x.e->>'nombre', '')), '\s+', ' ', 'g'), 150),
+         greatest(round(case when x.e->>'iva' ~ '^-?\d+(\.\d+)?$' then (x.e->>'iva')::numeric else 0 end), 0)::bigint,
+         round(case when x.e->>'total' ~ '^-?\d+(\.\d+)?$' then abs((x.e->>'total')::numeric) else 0 end)::bigint
+    from jsonb_array_elements(p_docs) with ordinality as x(e, ord)
+$$;
+
+-- Compras y gastos sin anular que todavía no tienen una factura de la DIAN. Lo de Siigo se agrupa por documento y
+-- proveedor: una factura que Siigo partió en una compra y varios gastos cuenta entera.
+create or replace function public.bpos__dian_candidatos()
+returns table (grupo text, ids uuid[], tipo text, etiqueta text, fecha date, total numeric, nit text, nombre text, numeros text)
+language sql stable security definer set search_path = public, pg_temp as $$
+  with base as (
+    select c.id, 'compra'::text as tipo, 'Compra N° ' || c.numero as etiqueta, c.fecha, c.total::numeric as total,
+           public.bpos__nit(c.proveedor_nit) as nit, c.proveedor as nombre,
+           coalesce(c.factura, '') || ' ' || coalesce(c.referencia, '') as numeros,
+           case when c.siigo_ref is not null then 's:' || split_part(c.siigo_ref, '|', 1) || '|' || public.bpos__nit(split_part(c.siigo_ref, '|', 2))
+                else c.id::text end as grupo
+      from public.bpos_compras c where not c.anulado
+    union all
+    select g.id, 'gasto', 'Gasto: ' || g.descripcion, g.fecha, g.valor::numeric,
+           public.bpos__nit(coalesce(nullif(split_part(g.siigo_ref, '|', 3), ''), g.nit)), g.beneficiario,
+           coalesce(g.referencia, '') || ' ' || g.descripcion,
+           case when g.siigo_ref is not null then 's:' || split_part(g.siigo_ref, '|', 1) || '|' || public.bpos__nit(split_part(g.siigo_ref, '|', 3))
+                else g.id::text end
+      from public.bpos_gastos g where not g.anulado
+  ), grupos as (
+    select b.grupo, array_agg(b.id order by b.tipo, b.fecha, b.id) as ids, min(b.tipo) as tipo,
+           left(string_agg(distinct b.etiqueta, ' + '), 200) as etiqueta, min(b.fecha) as fecha, sum(b.total) as total,
+           max(b.nit) as nit, min(b.nombre) as nombre, string_agg(b.numeros, ' ') as numeros
+      from base b group by b.grupo
+  )
+  select g.* from grupos g
+   where not exists (select 1 from public.bpos_dian_documentos d where d.vinculos && g.ids)
+$$;
+
+-- Revisa un listado de la DIAN sin guardar nada (administrador).
+-- p_docs: [{"cufe","tipo":"factura|equivalente|nota_credito|nota_debito","numero","folio","fecha","nit","nombre","iva","total"}]
+-- Cada documento sale con su estado: registrada (mismo CUFE ya cargado, o mismo proveedor, número y valor), posible (mismo
+-- proveedor y valor con fecha cercana, o mismo número con otro valor: hay que confirmar), nueva, ignorada, nota (nota crédito)
+-- o error. A las nuevas se les sugiere destino (compra si al proveedor ya se le registran compras) y categoría.
+create or replace function public.bpos_dian_revisar(p_docs jsonb)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  m record;
+  v_ords bigint[] := '{}';
+  v_grupos text[] := '{}';
+  v_match jsonb := '{}'::jsonb;
+begin
+  if p_docs is null or jsonb_typeof(p_docs) <> 'array' then raise exception 'Revisa el listado de la DIAN.'; end if;
+  if jsonb_array_length(p_docs) > 3000 then raise exception 'Son más de 3.000 documentos: descarga el listado de la DIAN por meses.'; end if;
+  -- Coincidencias, de la más segura a la menos; cada documento y cada compra o gasto se usa una sola vez.
+  for m in
+    with d as (
+      select e.* from public.bpos__dian_entrada(p_docs) e
+       where e.cufe <> '' and e.fecha is not null and e.tipo <> 'nota_credito'
+         and not exists (select 1 from public.bpos_dian_documentos r where r.cufe = e.cufe)
+    ), k as (select * from public.bpos__dian_candidatos())
+    select * from (
+      select d.ord, k.grupo, k.ids, k.tipo, k.etiqueta, k.fecha, k.total, k.nombre,
+             case when length(d.folio) >= 3 and public.bpos__mismo_nit(k.nit, d.nit)
+                       and k.numeros ~ ('(^|[^0-9])0*' || d.folio || '([^0-9]|$)')
+                    then case when abs(k.total - d.total) <= greatest(100, d.total * 0.02) then 1 else 2 end
+                  when public.bpos__mismo_nit(k.nit, d.nit) and abs(k.total - d.total) <= 100 and abs(k.fecha - d.fecha) <= 20 then 3
+                  when k.nit = '' and abs(k.total - d.total) <= 100 and abs(k.fecha - d.fecha) <= 10 then 4 end as nivel,
+             abs(k.total - d.total) as dt, abs(k.fecha - d.fecha) as df
+        from d join k on public.bpos__mismo_nit(k.nit, d.nit)
+                      or (k.nit = '' and abs(k.total - d.total) <= 100 and abs(k.fecha - d.fecha) <= 10)
+    ) p
+    where p.nivel is not null
+    order by p.nivel, p.dt, p.df, p.ord
+  loop
+    continue when m.ord = any(v_ords) or m.grupo = any(v_grupos);
+    v_ords := v_ords || m.ord;
+    v_grupos := v_grupos || m.grupo;
+    v_match := v_match || jsonb_build_object(m.ord::text, jsonb_build_object('nivel', m.nivel,
+                 'coincide', jsonb_build_object('ids', to_jsonb(m.ids), 'tipo', m.tipo, 'etiqueta', m.etiqueta,
+                                                'fecha', m.fecha, 'total', m.total, 'nombre', m.nombre)));
+  end loop;
+
+  return jsonb_build_object('docs', coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'ord', x.ord, 'cufe', x.cufe, 'estado', x.estado,
+             'motivo', case x.estado
+                         when 'error' then 'No trae CUFE o fecha.'
+                         when 'ignorada' then 'La marcaste para no registrar.'
+                         when 'registrada' then case when x.reg_estado = 'vinculada' then 'Ya estaba registrada.'
+                                                     when x.reg_estado is not null then 'Ya se cargó desde la DIAN.'
+                                                     else 'Mismo proveedor, número y valor.' end
+                         when 'nota' then 'Nota crédito: corrige o anula a mano la factura que afecta.'
+                         when 'posible' then case (v_match->(x.ord::text)->>'nivel')::int
+                                               when 2 then 'Mismo proveedor y número, pero otro valor.'
+                                               when 3 then 'Mismo proveedor y valor, fecha cercana.'
+                                               else 'Mismo valor y fecha cercana (sin NIT registrado).' end
+                         else case when x.reg_estado is not null then 'La habías registrado y la anularon.' end end,
+             'coincide', v_match->(x.ord::text)->'coincide',
+             'destino', case when x.estado in ('nueva', 'posible') then case when x.con_compras then 'compra' else 'gasto' end end,
+             'categoria', case when x.estado in ('nueva', 'posible') then x.categoria end) order by x.ord)
+      from (
+        select d.ord, d.cufe, r.estado as reg_estado,
+               case when d.cufe = '' or d.fecha is null then 'error'
+                    when r.estado = 'ignorada' then 'ignorada'
+                    when r.vigente then 'registrada'
+                    when d.tipo = 'nota_credito' then 'nota'
+                    when (v_match->(d.ord::text)->>'nivel')::int = 1 then 'registrada'
+                    when v_match ? d.ord::text then 'posible'
+                    else 'nueva' end as estado,
+               exists (select 1 from public.bpos_compras c
+                        where not c.anulado and public.bpos__mismo_nit(public.bpos__nit(c.proveedor_nit), d.nit)) as con_compras,
+               (select g.categoria from public.bpos_gastos g
+                 where not g.anulado and g.categoria <> 'nomina'
+                   and public.bpos__mismo_nit(public.bpos__nit(coalesce(nullif(split_part(g.siigo_ref, '|', 3), ''), g.nit)), d.nit)
+                 group by g.categoria order by count(*) desc, g.categoria limit 1) as categoria
+          from public.bpos__dian_entrada(p_docs) d
+          left join lateral (
+            select r0.estado, exists (select 1 from public.bpos_compras c where c.id = any(r0.vinculos) and not c.anulado
+                                      union all
+                                      select 1 from public.bpos_gastos g where g.id = any(r0.vinculos) and not g.anulado) as vigente
+              from public.bpos_dian_documentos r0 where r0.cufe = d.cufe
+          ) r on true
+      ) x), '[]'::jsonb));
+end $$;
+
+-- Registra lo elegido de un listado de la DIAN (administrador). p_docs: los mismos documentos con
+--   "accion": "gasto" | "compra" | "vincular" | "ignorar", "categoria" (gasto) e "ids" (vincular: la compra o los gastos que ya estaban).
+-- p_medio: cómo se pagaron (transferencia, efectivo fuera de la caja, tarjeta u otro). p_por_pagar: las compras quedan por pagar
+-- (los gastos siempre van pagados). Un CUFE ya registrado, vinculado o ignorado no se vuelve a guardar.
+create or replace function public.bpos_dian_registrar(p_docs jsonb, p_medio text default 'transferencia', p_por_pagar boolean default false)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  v_uid uuid := public.bpos__exigir(true);
+  v_hoy date := (now() at time zone 'America/Bogota')::date;
+  r record;
+  v_reg record;
+  v_id uuid;
+  v_ids uuid[];
+  v_nombre text;
+  v_gastos int := 0;
+  v_compras int := 0;
+  v_vinc int := 0;
+  v_ign int := 0;
+  v_ya int := 0;
+  v_valor bigint := 0;
+  v_res jsonb;
+begin
+  if p_docs is null or jsonb_typeof(p_docs) <> 'array' or jsonb_array_length(p_docs) = 0 then
+    raise exception 'No hay facturas para registrar.';
+  end if;
+  if jsonb_array_length(p_docs) > 3000 then raise exception 'Son más de 3.000 documentos: hazlo por meses.'; end if;
+  if coalesce(p_medio, '') not in ('transferencia', 'efectivo', 'tarjeta', 'otro') then
+    raise exception 'Elige cómo se pagaron: transferencia, efectivo, tarjeta u otro.';
+  end if;
+  for r in
+    select d.*, x.e->>'accion' as accion, x.e->>'categoria' as categoria, x.e->'ids' as ids
+      from public.bpos__dian_entrada(p_docs) d
+      join jsonb_array_elements(p_docs) with ordinality as x(e, ord) on x.ord = d.ord
+     order by d.ord
+  loop
+    if r.cufe = '' or r.fecha is null then raise exception 'Hay un documento sin CUFE o sin fecha.'; end if;
+    if coalesce(r.accion, '') not in ('gasto', 'compra', 'vincular', 'ignorar') then
+      raise exception 'Elige qué hacer con la factura %.', coalesce(r.numero, left(r.cufe, 12));
+    end if;
+    if r.fecha > v_hoy then raise exception 'La factura % tiene fecha futura.', coalesce(r.numero, left(r.cufe, 12)); end if;
+    select r0.estado, exists (select 1 from public.bpos_compras c where c.id = any(r0.vinculos) and not c.anulado
+                              union all
+                              select 1 from public.bpos_gastos g where g.id = any(r0.vinculos) and not g.anulado) as vigente
+      into v_reg from public.bpos_dian_documentos r0 where r0.cufe = r.cufe;
+    if found and (v_reg.estado = 'ignorada' or v_reg.vigente) then
+      v_ya := v_ya + 1;
+      continue;
+    end if;
+    -- La habían registrado y la anularon: se puede registrar otra vez.
+    delete from public.bpos_dian_documentos where cufe = r.cufe;
+    v_nombre := coalesce(nullif(r.nombre, ''), 'NIT ' || nullif(r.nit, ''), 'Proveedor sin nombre');
+
+    if r.accion = 'ignorar' then
+      insert into public.bpos_dian_documentos (cufe, tipo, numero, fecha, nit, nombre, iva, total, estado, creado_por)
+      values (r.cufe, r.tipo, r.numero, r.fecha, nullif(r.nit, ''), nullif(r.nombre, ''), r.iva, r.total, 'ignorada', v_uid);
+      v_ign := v_ign + 1;
+      continue;
+    end if;
+
+    if r.accion = 'vincular' then
+      if jsonb_typeof(r.ids) <> 'array' or jsonb_array_length(r.ids) = 0
+         or exists (select 1 from jsonb_array_elements_text(r.ids) i
+                     where i !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') then
+        raise exception 'Falta la compra o el gasto que corresponde a la factura %.', coalesce(r.numero, left(r.cufe, 12));
+      end if;
+      select array_agg(distinct i::uuid) into v_ids from jsonb_array_elements_text(r.ids) i;
+      if exists (select 1 from unnest(v_ids) u
+                  where not exists (select 1 from public.bpos_compras c where c.id = u and not c.anulado)
+                    and not exists (select 1 from public.bpos_gastos g where g.id = u and not g.anulado)) then
+        raise exception 'La compra o el gasto de la factura % ya no existe o está anulado.', coalesce(r.numero, left(r.cufe, 12));
+      end if;
+      if exists (select 1 from public.bpos_dian_documentos d where d.vinculos && v_ids) then
+        raise exception 'La compra o el gasto de la factura % ya tiene otra factura de la DIAN.', coalesce(r.numero, left(r.cufe, 12));
+      end if;
+      insert into public.bpos_dian_documentos (cufe, tipo, numero, fecha, nit, nombre, iva, total, estado, vinculos, creado_por)
+      values (r.cufe, r.tipo, r.numero, r.fecha, nullif(r.nit, ''), nullif(r.nombre, ''), r.iva, r.total, 'vinculada', v_ids, v_uid);
+      -- Lo que se hizo a mano sin NIT queda con el NIT de la DIAN, para encontrarlo la próxima vez.
+      update public.bpos_gastos set nit = r.nit where id = any(v_ids) and nit is null and siigo_ref is null and r.nit <> '';
+      v_vinc := v_vinc + 1;
+      continue;
+    end if;
+
+    if r.tipo = 'nota_credito' then
+      raise exception 'La nota crédito % no se registra sola: corrige o anula la factura que afecta.', coalesce(r.numero, left(r.cufe, 12));
+    end if;
+    if r.total <= 0 then raise exception 'La factura % no tiene valor.', coalesce(r.numero, left(r.cufe, 12)); end if;
+    -- Ya estaba (mismo proveedor, número y valor): se vincula en vez de guardarla otra vez.
+    v_ids := null;
+    if length(r.folio) >= 3 then
+      select k.ids into v_ids from public.bpos__dian_candidatos() k
+       where public.bpos__mismo_nit(k.nit, r.nit) and k.numeros ~ ('(^|[^0-9])0*' || r.folio || '([^0-9]|$)')
+         and abs(k.total - r.total) <= greatest(100, r.total * 0.02)
+       order by abs(k.total - r.total), abs(k.fecha - r.fecha) limit 1;
+    end if;
+    if v_ids is not null then
+      insert into public.bpos_dian_documentos (cufe, tipo, numero, fecha, nit, nombre, iva, total, estado, vinculos, creado_por)
+      values (r.cufe, r.tipo, r.numero, r.fecha, nullif(r.nit, ''), nullif(r.nombre, ''), r.iva, r.total, 'vinculada', v_ids, v_uid);
+      v_ya := v_ya + 1;
+      continue;
+    end if;
+
+    if r.accion = 'gasto' then
+      if coalesce(r.categoria, '') not in ('arriendo', 'servicios', 'proveedores', 'mantenimiento', 'impuestos', 'publicidad', 'otros') then
+        raise exception 'Elige la categoría del gasto de la factura %.', coalesce(r.numero, left(r.cufe, 12));
+      end if;
+      insert into public.bpos_gastos (fecha, categoria, descripcion, beneficiario, nit, valor, medio, referencia, creado_por, detalle)
+      values (r.fecha, r.categoria, left('Factura ' || coalesce(r.numero, 's/n') || ' · ' || v_nombre, 200), left(v_nombre, 150),
+              nullif(r.nit, ''), r.total, p_medio, 'DIAN ' || coalesce(r.numero, left(r.cufe, 12)), v_uid,
+              jsonb_build_object('origen', 'DIAN', 'cufe', r.cufe, 'iva', r.iva))
+      returning id into v_id;
+      v_gastos := v_gastos + 1;
+    else
+      insert into public.bpos_compras (fecha, proveedor, proveedor_nit, factura, subtotal, descuento, impuestos, total, medio,
+                                       pagada, pagada_en, pago_medio, referencia, notas, creado_por)
+      values (r.fecha, left(v_nombre, 150), nullif(r.nit, ''), r.numero, r.total - least(r.iva, r.total), 0, least(r.iva, r.total), r.total,
+              case when p_por_pagar then 'credito' else p_medio end, not p_por_pagar,
+              case when not p_por_pagar then r.fecha end, case when not p_por_pagar then p_medio end,
+              'DIAN', 'Importada de la DIAN · CUFE ' || left(r.cufe, 16) || '…', v_uid)
+      returning id into v_id;
+      insert into public.bpos_compras_items (compra_id, descripcion, cantidad, empaque, costo_unit, total, orden)
+      values (v_id, left('Factura ' || coalesce(r.numero, 's/n'), 200), 1, 1, r.total, r.total, 1);
+      v_compras := v_compras + 1;
+    end if;
+    insert into public.bpos_dian_documentos (cufe, tipo, numero, fecha, nit, nombre, iva, total, estado, vinculos, creado_por)
+    values (r.cufe, r.tipo, r.numero, r.fecha, nullif(r.nit, ''), nullif(r.nombre, ''), r.iva, r.total, 'registrada', array[v_id], v_uid);
+    v_valor := v_valor + r.total;
+  end loop;
+
+  v_res := jsonb_build_object('gastos', v_gastos, 'compras', v_compras, 'vinculadas', v_vinc, 'ignoradas', v_ign,
+                              'ya_estaban', v_ya, 'valor', v_valor);
+  perform public.bpos__aud(v_uid, 'dian_registrar', null, v_res);
   return v_res;
 end $$;
 

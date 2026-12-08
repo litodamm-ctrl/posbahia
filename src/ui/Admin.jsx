@@ -6,6 +6,7 @@ import { TIPO_CANCEL } from './Caja.jsx';
 import Reportes from './Reportes.jsx';
 import HistoricoSiigo from './HistoricoSiigo.jsx';
 import { LeerFactura, AvisoLeida } from './LeerFactura.jsx';
+import FacturasDian from './FacturasDian.jsx';
 
 /* ------------------------------------------------------------------ */
 /* Administración: resumen del periodo, compras, gastos, nómina e      */
@@ -180,7 +181,10 @@ function Compras({ desde, hasta }) {
           <div className="tarjeta"><span>Por pagar</span><b className={d.por_pagar_total ? 'alerta-txt' : ''}>{pesos(d.por_pagar_total)}</b><span className="peq">{d.por_pagar.length} a crédito</span></div>
         </div>
       </div>
-      <div className="fila"><button className="btn primario" onClick={() => setModal({ tipo: 'nueva' })}>+ Registrar factura de compra</button></div>
+      <div className="fila">
+        <button className="btn primario" onClick={() => setModal({ tipo: 'nueva' })}>+ Registrar factura de compra</button>
+        <button className="btn" onClick={() => setModal({ tipo: 'dian' })} title="Sube el listado de facturas recibidas de la DIAN: solo se guardan las que no estén registradas">Facturas de la DIAN</button>
+      </div>
 
       {d.por_pagar.length > 0 && (
         <section className="tarjeta">
@@ -240,6 +244,7 @@ function Compras({ desde, hasta }) {
           onListo={async (c) => { avisar(modal.c ? 'Compra actualizada' : `Compra N° ${c.numero} registrada`); await cargar(); }} />
       )}
       {modal?.tipo === 'ver' && <VerCompra c={modal.c} onCerrar={() => setModal(null)} />}
+      {modal?.tipo === 'dian' && <FacturasDian onCerrar={() => setModal(null)} onListo={cargar} />}
       {modal?.tipo === 'pagar' && <PagarCompra c={modal.c} onCerrar={() => setModal(null)} onListo={async () => { avisar('Compra pagada'); await cargar(); }} />}
       {modal?.tipo === 'anular' && (
         <PedirTexto titulo={`Anular compra N° ${modal.c.numero}`} peligro boton="Anular compra" minimo={5}
@@ -498,7 +503,10 @@ function Gastos({ desde, hasta }) {
         <div className="tarjeta"><span>Ventas del periodo</span><b>{pesos(d.ventas_netas)}</b><span className="peq">con impoconsumo</span></div>
         <div className="tarjeta"><span>Ventas − gastos</span><b className={d.ventas_netas - d.total < 0 ? 'alerta-txt' : ''}>{pesos(d.ventas_netas - d.total)}</b><span className="peq">sin contar compras</span></div>
       </div>
-      <div className="fila"><button className="btn primario" onClick={() => setModal({ tipo: 'nuevo' })}>+ Registrar gasto</button></div>
+      <div className="fila">
+        <button className="btn primario" onClick={() => setModal({ tipo: 'nuevo' })}>+ Registrar gasto</button>
+        <button className="btn" onClick={() => setModal({ tipo: 'dian' })} title="Sube el listado de facturas recibidas de la DIAN: solo se guardan las que no estén registradas">Facturas de la DIAN</button>
+      </div>
       {cats.length > 0 && (
         <section className="tarjeta">
           <div className="barras">
@@ -514,6 +522,7 @@ function Gastos({ desde, hasta }) {
         <TablaGastos lista={lista} onModal={setModal} />
       </section>
       <ModalesGasto modal={modal} setModal={setModal} cargar={cargar} llamar={llamar} avisar={avisar} gastos={d.gastos} />
+      {modal?.tipo === 'dian' && <FacturasDian onCerrar={() => setModal(null)} onListo={cargar} />}
     </>
   );
 }
@@ -552,7 +561,7 @@ function TablaGastos({ lista, onModal, nomina = false }) {
 }
 
 function ModalesGasto({ modal, setModal, cargar, llamar, avisar, gastos, nomina }) {
-  if (!modal || modal.tipo === 'excel') return null;
+  if (!modal || modal.tipo === 'excel' || modal.tipo === 'dian') return null;
   if (modal.tipo === 'anular') {
     return (
       <PedirTexto titulo={`Anular ${modal.g.categoria === 'nomina' ? 'pago de nómina' : 'gasto'}`} peligro boton="Anular" minimo={5}
